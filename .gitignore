@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.venv/
+out/
+# scratch artefacts of acceptance runs and the unpacked reference archive
+analysis/
+ref/
+# release archives built from this folder
+dist/
+*.egg-info/
