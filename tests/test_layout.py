@@ -4,7 +4,13 @@ import math
 import pytest
 
 from img2roller import contracts
-from img2roller.layout import LayoutError, compute_layout, fit_body
+from img2roller.layout import (
+    MAX_CANVAS_PIXELS,
+    MAX_REPEAT,
+    LayoutError,
+    compute_layout,
+    fit_body,
+)
 
 BODY = contracts.BodySpec()
 CIRC = BODY.circumference
@@ -28,9 +34,13 @@ def test_default_fit_1600x794_is_centered():
 
 
 def test_wide_image_fills_circumference():
-    lay = compute_layout(4000, 500, BODY)
-    assert lay.canvas_w == 4000
-    assert lay.mm_per_px == pytest.approx(CIRC / 4000, rel=1e-12)
+    # 3000 px wide: the fit resolves to exactly 3000 canvas columns and stays
+    # under the MAX_CANVAS_PIXELS cap (4000 px wide would now be clamped,
+    # see test_wide_image_canvas_is_capped below)
+    lay = compute_layout(3000, 500, BODY)
+    assert lay.canvas_w == 3000
+    assert lay.mm_per_px == pytest.approx(CIRC / 3000, rel=1e-12)
+    assert lay.source_scale == 1.0
 
 
 def test_width_60_repeat_2_two_symmetric_copies():
@@ -126,3 +136,61 @@ def test_fit_body_results_are_valid_bodies():
         # end features keep their offsets from the reference body
         assert math.isclose(res.chamfer_end, BODY.chamfer_end)
         assert res.neck_end == BODY.neck_end and res.lip_end == BODY.lip_end
+
+
+# ------------------------------------------------------- canvas size clamping
+
+
+def test_default_fit_1600x800_unchanged_with_source_scale_one():
+    """The plain default fit must stay exactly as before the clamp existed."""
+    lay = compute_layout(1600, 800, BODY)
+    assert lay.mm_per_px == pytest.approx((BAND - 2.0) / 800, rel=1e-3)
+    assert lay.canvas_w * lay.mm_per_px == pytest.approx(CIRC, rel=1e-12)
+    assert lay.canvas_h == round(BAND / lay.mm_per_px)
+    assert lay.canvas_w * lay.canvas_h <= MAX_CANVAS_PIXELS
+    assert lay.source_scale == 1.0
+
+
+def test_repeat_400_canvas_is_capped_and_source_shrinks():
+    """repeat=400 on a 128 px wide picture used to ask for a ~51200 px canvas."""
+    lay = compute_layout(128, 64, BODY, repeat=400)
+    assert lay.canvas_w * lay.canvas_h <= MAX_CANVAS_PIXELS
+    assert 0 < lay.source_scale < 1
+
+
+def test_wide_image_canvas_is_capped():
+    """4000x500 fit used to give a 4000x1585 canvas (6.3 M px); now clamped."""
+    lay = compute_layout(4000, 500, BODY)
+    assert lay.canvas_w < 4000
+    assert lay.canvas_w * lay.canvas_h <= MAX_CANVAS_PIXELS
+    assert 0 < lay.source_scale < 1
+    # the printed size is the requested fit, not the clamped canvas resolution
+    assert lay.print_width_mm == pytest.approx(CIRC, rel=0.02)
+
+
+def test_very_long_band_stays_under_cap():
+    """A giant --length inflates the band; the canvas must still fit the cap."""
+    body = contracts.BodySpec(length=100_000.0)
+    body.validate()
+    lay = compute_layout(1600, 800, body)
+    assert lay.canvas_w * lay.canvas_h <= MAX_CANVAS_PIXELS
+    assert lay.source_scale < 1
+
+
+def test_nonfinite_mm_arguments_raise_value_error():
+    with pytest.raises(ValueError):
+        compute_layout(100, 100, BODY, width_mm=float("nan"))
+    with pytest.raises(ValueError):
+        compute_layout(100, 100, BODY, width_mm=float("inf"))
+    with pytest.raises(ValueError):
+        compute_layout(100, 100, BODY, height_mm=float("inf"))
+    with pytest.raises(ValueError):
+        compute_layout(100, 100, BODY, margin_mm=float("nan"))
+
+
+def test_repeat_out_of_range_raises_layout_error():
+    with pytest.raises(LayoutError) as excinfo:
+        compute_layout(100, 100, BODY, repeat=MAX_REPEAT + 1)
+    assert str(MAX_REPEAT) in str(excinfo.value)
+    with pytest.raises(LayoutError):
+        compute_layout(100, 100, BODY, repeat=2.5)  # not an integer

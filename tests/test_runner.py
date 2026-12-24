@@ -8,6 +8,7 @@ written into ``tmp_path`` and passed via ``script=``, so they never depend on
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -143,6 +144,137 @@ def test_gpu_flags_opengl_platform_dependent(monkeypatch: pytest.MonkeyPatch) ->
     assert runner.gpu_flags("opengl") == []
     monkeypatch.setattr(runner.sys, "platform", "win32")
     assert runner.gpu_flags("opengl") == ["--gpu-backend", "opengl"]
+
+
+def test_gpu_flags_accepts_case_insensitive_backend() -> None:
+    """"OpenGL"/"VULKAN" are accepted and normalized to Blender's lowercase flag."""
+    assert runner.gpu_flags("OpenGL") == ["--gpu-backend", "opengl"]
+    assert runner.gpu_flags("VULKAN") == ["--gpu-backend", "vulkan"]
+    with pytest.raises(ValueError):
+        runner.gpu_flags("Metal")
+
+
+def test_gpu_flags_darwin_drops_both_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS has neither backend: opengl AND vulkan both become no flags."""
+    monkeypatch.setattr(runner.sys, "platform", "darwin")
+    assert runner.gpu_flags("opengl") == []
+    assert runner.gpu_flags("vulkan") == []
+    monkeypatch.setattr(runner.sys, "platform", "win32")
+    assert runner.gpu_flags("vulkan") == ["--gpu-backend", "vulkan"]
+
+
+def test_registry_entry_without_location_or_icon_contributes_nothing() -> None:
+    """A Blender uninstall entry with empty InstallLocation AND DisplayIcon is skipped.
+
+    The old fallback turned an empty location into ".\\blender.exe" (the
+    current directory), so an unrelated blender.exe in the cwd could be picked
+    up.  The per-entry logic lives in the extracted _entry_location helper.
+    """
+    assert runner._entry_location(lambda name: "") == ""
+
+    icon_only = lambda name: {"DisplayIcon": r'"C:\Blender\blender.exe",0'}.get(name, "")
+    assert runner._entry_location(icon_only) == r"C:\Blender"
+
+    location_only = lambda name: {"InstallLocation": r"C:\Program Files\Blender"}.get(name, "")
+    assert runner._entry_location(location_only) == r"C:\Program Files\Blender"
+
+
+def test_find_blender_resolves_relative_and_home_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative and ~ paths come back absolute and resolved.
+
+    run_job starts Blender with the job temp directory as its cwd, so a
+    relative path handed to CreateProcess (or to -P) would be resolved in the
+    wrong directory; find_blender must therefore never return one.
+    """
+    fake = tmp_path / "my_blender.exe"
+    fake.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+
+    found = find_blender("my_blender.exe")
+    assert Path(found).is_absolute()
+    assert Path(found) == fake.resolve()
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("IMG2ROLLER_BLENDER", "~/my_blender.exe")
+    found_home = find_blender()
+    assert Path(found_home).is_absolute()
+    assert Path(found_home) == fake.resolve()
+
+
+def test_run_job_accepts_relative_script_from_other_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative -P script resolves against the caller's cwd, not the job's temp cwd."""
+    _write_script(tmp_path, "ok_rel_job.py", "print('IMG2ROLLER_JOB_OK {}')\n")
+    monkeypatch.chdir(tmp_path)  # job temp cwd is created elsewhere by run_job
+    result = run_job(_make_job(tmp_path), script="ok_rel_job.py")
+    assert result.stats == {}
+
+
+def test_run_job_accepts_relative_blender_path_from_other_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative blender path resolves against the caller's cwd, not the job's temp cwd.
+
+    The caller's cwd is put on the same drive as the real Blender (os.path.relpath
+    cannot cross drives) but stays far away from run_job's temp job directory.
+    """
+    script = _write_script(tmp_path, "ok_job.py", "print('IMG2ROLLER_JOB_OK {}')\n")
+    drive = Path(_BLENDER).anchor
+    relative = os.path.relpath(_BLENDER, drive)
+    monkeypatch.chdir(drive)
+    result = run_job(_make_job(tmp_path), script=script, blender=relative)
+    assert result.stats == {}
+
+
+def test_run_job_timeout_message_contains_output_tail(tmp_path: Path) -> None:
+    """TimeoutError embeds the tail of what Blender printed before being killed."""
+    script = _write_script(
+        tmp_path,
+        "slow_job.py",
+        "import time\n"
+        "print('TIMEOUT_TAIL_CANARY_12345', flush=True)\n"
+        "time.sleep(60)\n",
+    )
+    with pytest.raises(TimeoutError) as excinfo:
+        run_job(_make_job(tmp_path), script=script, timeout=8.0)
+    message = str(excinfo.value)
+    assert "did not finish within" in message
+    assert "TIMEOUT_TAIL_CANARY_12345" in message
+
+
+def test_run_job_rejects_non_object_ok_payload(tmp_path: Path) -> None:
+    """An OK marker whose JSON payload is not an object raises JobFailed."""
+    script = _write_script(
+        tmp_path,
+        "list_job.py",
+        "print('IMG2ROLLER_JOB_OK [1, 2, 3]')\n",
+    )
+    with pytest.raises(JobFailed) as excinfo:
+        run_job(_make_job(tmp_path), script=script)
+    assert "not a JSON object" in str(excinfo.value)
+    assert "[1, 2, 3]" in str(excinfo.value)
+
+
+def test_run_job_does_not_leak_python_env_to_blender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poisoned PYTHONPATH must never reach Blender's own interpreter."""
+    script = _write_script(
+        tmp_path,
+        "envprobe_job.py",
+        "import json, os\n"
+        "leaked = [k for k in os.environ\n"
+        "          if k.upper().startswith('PYTHON')\n"
+        "          and 'IMG2ROLLER_POISON_TEST' in os.environ[k]]\n"
+        "print('POISONLEAK ' + json.dumps(leaked))\n"
+        "print('IMG2ROLLER_JOB_OK {}')\n",
+    )
+    monkeypatch.setenv("PYTHONPATH", r"D:\Zcode\_fixA\poisoned")
+    result = run_job(_make_job(tmp_path), script=script)
+    assert "POISONLEAK []" in result.stdout
 
 
 def _argv_from_stdout(stdout: str) -> list[str]:

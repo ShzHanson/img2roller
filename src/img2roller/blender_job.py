@@ -123,7 +123,8 @@ def make_relief_bm(
     """Extrude one component on the flat sheet, then wrap it onto the cylinder.
 
     Raises :class:`ReliefNotClosed` when the curve fill does not produce a
-    watertight shell (e.g. self-intersecting input polygon).
+    watertight shell (e.g. self-intersecting input polygon) or nothing at all
+    (degenerate outline such as a collinear loop).
     """
     extrude = (body.relief_height + relief.sink) / 2.0
     top_radius = body.top_radius
@@ -140,13 +141,28 @@ def make_relief_bm(
         sp.use_cyclic_u = True
     ob = bpy.data.objects.new(name, cu)
     bpy.context.scene.collection.objects.link(ob)
-    dg = bpy.context.evaluated_depsgraph_get()
-    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
     bm = bmesh.new()
-    bm.from_mesh(me)
-    bpy.data.objects.remove(ob)
-    bpy.data.curves.remove(cu)
-    bpy.data.meshes.remove(me)
+    me = None
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+        bm.from_mesh(me)
+        # a degenerate outline (e.g. a zero-length loop of identical points)
+        # yields no shell at all: either 0 verts, or only loose verts without a
+        # single face (Blender's fill never returns a truly 0-vert mesh here).
+        # Refuse both, so run() records the skip instead of merging stray
+        # vertices into the master mesh.
+        if not len(bm.verts) or not len(bm.faces):
+            raise ReliefNotClosed("curve fill produced an empty mesh")
+    except Exception:
+        bm.free()
+        raise
+    finally:
+        # temporary object / curve / mesh must never leak, on any path
+        if me is not None:
+            bpy.data.meshes.remove(me)
+        bpy.data.objects.remove(ob)
+        bpy.data.curves.remove(cu)
 
     # cap and wall vertices come out duplicated; without the merge the prism
     # is not a closed shell
@@ -191,6 +207,14 @@ def make_relief_bm(
             bm.free()
             raise ReliefNotClosed("subdivision did not converge")
 
+    # same watertight check again AFTER subdividing: degenerate slivers from a
+    # bad fill can tear open under the splits, and the wrap would bake that
+    # hole into the print
+    bad = [e for e in bm.edges if len(e.link_faces) != 2]
+    if bad:
+        bm.free()
+        raise ReliefNotClosed(f"{len(bad)} edges without exactly 2 faces after subdivision")
+
     # wrap: z in [-extrude, extrude] -> radius in [radius - sink, top_radius]
     base_r = top_radius - extrude
     for v in bm.verts:
@@ -221,6 +245,12 @@ def orient_master(bm: bmesh.types.BMesh, body: contracts.BodySpec, orientation: 
         for v in bm.verts:
             x, y, z = v.co
             v.co = (x, z, -y + top)
+
+
+def ensure_nonempty(bm: bmesh.types.BMesh) -> None:
+    """Refuse an empty master mesh: its bounds would be +/-inf and the STL empty."""
+    if not len(bm.verts):
+        raise ValueError("empty mesh: nothing was built")
 
 
 def bm_bounds(bm: bmesh.types.BMesh) -> tuple[list[float], list[float]]:
@@ -446,6 +476,15 @@ def run(argv: list[str]) -> dict:
         raise ValueError("missing job.json path after '--'")
     job = contracts.JobSpec.read_json(Path(args[0]))
     body, relief, outputs = job.body, job.relief, job.outputs
+    # second line of defence against relative paths (the contract already
+    # demands absolute ones): Blender resolves a relative render/save path
+    # against its own working directory or the .blend folder
+    outputs.stl = str(Path(outputs.stl).resolve())
+    if outputs.blend:
+        outputs.blend = str(Path(outputs.blend).resolve())
+    outputs.previews = [str(Path(p).resolve()) for p in outputs.previews]
+    if job.relief_mesh:
+        job.relief_mesh = str(Path(job.relief_mesh).resolve())
     raster_tris = load_relief_mesh(job.relief_mesh)  # fails fast on bad input
     if raster_tris is not None:
         log(f"relief_mesh: {len(raster_tris)} wrapped triangles from {job.relief_mesh}")
@@ -501,6 +540,7 @@ def run(argv: list[str]) -> dict:
         merge_raster_mesh(master, raster_tris, "relief_raster")
         log(f"raster relief merged: +{len(raster_tris)} triangles")
     orient_master(master, body, outputs.orientation)
+    ensure_nonempty(master)
     lo, hi = bm_bounds(master)
     triangles, vertices = len(master.faces), len(master.verts)
     log(f"mesh: {triangles} triangles, {vertices} vertices")

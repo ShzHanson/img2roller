@@ -18,7 +18,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from img2roller import contracts, layout, runner
+from img2roller import contracts, imaging, layout, runner
+from img2roller import cli as cli_module
 from img2roller.cli import main
 from tests.stl_utils import outer_ink_mask, read_stl
 
@@ -304,6 +305,216 @@ def test_help_mentions_vector_experimental_and_gpu_backend(
     out = capsys.readouterr().out
     assert "实验性" in out
     assert "--gpu-backend" in out
+
+
+# ----------------------------------------------- robustness (no Blender needed)
+
+
+def test_out_of_range_numeric_options_exit_two(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every numeric option outside its range (or non-finite) exits 2 with a
+    Chinese message — never a traceback."""
+    cases = [
+        ["--blur", "inf"],
+        ["--blur", "nan"],
+        ["--blur", "100.5"],
+        ["--color-tol", "-5"],
+        ["--color-tol", "300"],
+        ["--repeat", "1001"],
+        ["--repeat", "0"],
+        ["--dilate-mm", "51"],
+        ["--erode-mm", "-1"],
+        ["--min-line-mm", "60"],
+        ["--min-island-mm2", "20000"],
+        ["--margin-mm", "-1"],
+        ["--margin-mm", "501"],
+        ["--radius", "0"],
+        ["--radius", "inf"],
+        ["--length", "0"],
+        ["--length", "inf"],
+        ["--relief", "0"],
+        ["--relief", "-1"],
+        ["--relief", "inf"],
+        ["--width-mm", "inf"],
+        ["--height-mm", "nan"],
+    ]
+    for extra in cases:
+        assert main(["whatever.png", *extra]) == 2, f"expected exit 2 for {extra}"
+        captured = capsys.readouterr()
+        blob = captured.out + captured.err
+        assert "Traceback" not in blob, f"traceback for {extra}: {blob}"
+        assert blob.strip(), f"no message for {extra}"
+
+
+def test_extreme_sizes_stay_bounded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--length 1e15 (used to try 23 PiB) and --width-mm 1e-7 (used to crash
+    with 'array is too big') now finish cleanly with a capped canvas."""
+    img = _make_image(tmp_path)
+    for extra in (["--length", "1e15"], ["--width-mm", "1e-7"]):
+        out = tmp_path / f"out_{extra[-1]}"
+        code = main([str(img), "-o", str(out), "--mask-only", *extra])
+        captured = capsys.readouterr()
+        blob = captured.out + captured.err
+        assert code in (0, 2), f"{extra}: exit {code}, output: {blob}"
+        assert "Traceback" not in blob, f"{extra}: {blob}"
+        if code == 0:
+            report = _read_report(out)
+            canvas_px = report["layout"]["canvas_w"] * report["layout"]["canvas_h"]
+            assert canvas_px <= layout.MAX_CANVAS_PIXELS, f"{extra}: canvas {canvas_px}"
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--length", "1e15"), ("--length", "2001"), ("--radius", "5000"), ("--relief", "60")],
+)
+def test_body_options_above_upper_bound_exit_two(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    value: str,
+) -> None:
+    """--radius/--length above 2000 mm and --relief above 50 mm exit 2 before
+    any work, with a message naming the option and its bound — no traceback."""
+    img = _make_image(tmp_path)
+    bound = {"--radius": "2000", "--length": "2000", "--relief": "50"}[option]
+    code = main([str(img), "-o", str(tmp_path / "out"), "--mask-only", option, value])
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert code == 2, f"{option} {value}: exit {code}, output: {blob}"
+    assert "Traceback" not in blob, f"{option} {value}: {blob}"
+    assert option in blob, f"{option} {value}: option not named in {blob!r}"
+    assert bound in blob, f"{option} {value}: bound not named in {blob!r}"
+
+
+@pytest.mark.parametrize("extra", [["--length", "2000"], ["--radius", "2000"]])
+def test_body_options_at_upper_bound_still_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    """The boundary values 2000 mm pass validation and --mask-only finishes
+    with exit 0 on a canvas that stays within MAX_CANVAS_PIXELS."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    started = time.monotonic()
+    assert main([str(img), "-o", str(out), "--mask-only", *extra]) == 0
+    wall = time.monotonic() - started
+    capsys.readouterr()
+    report = _read_report(out)
+    canvas_px = report["layout"]["canvas_w"] * report["layout"]["canvas_h"]
+    assert canvas_px <= layout.MAX_CANVAS_PIXELS
+    print(
+        f"{extra}: canvas {report['layout']['canvas_w']} x "
+        f"{report['layout']['canvas_h']} px = {canvas_px} px, wall {wall:.2f} s"
+    )
+
+
+def test_repeat_200_resamples_oversampled_source(tmp_path: Path) -> None:
+    """--repeat 200 shrinks the 400x200 source instead of building a huge canvas."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    assert main([str(img), "-o", str(out), "--mask-only", "--repeat", "200"]) == 0
+    report = _read_report(out)
+    canvas_px = report["layout"]["canvas_w"] * report["layout"]["canvas_h"]
+    assert canvas_px <= layout.MAX_CANVAS_PIXELS
+    assert report["image_px"] == [IMAGE_W, IMAGE_H]
+    used = report["image_used_px"]
+    assert used[0] < IMAGE_W and used[1] < IMAGE_H
+    assert any("缩小" in w for w in report["warnings"])
+
+
+def test_directory_in_place_of_report_json_exits_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A directory occupying report.json must give a clean exit 2, not an
+    OSError traceback after a long run."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "report.json").mkdir()
+    code = main([str(img), "-o", str(out), "--mask-only"])
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert code == 2
+    assert "Traceback" not in blob
+    assert blob.strip()
+
+
+def test_stale_outputs_are_removed_before_a_new_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Old report/STL files from an earlier run are deleted up front; unrelated
+    files survive.  The run stops at exit 3 (no Blender), so the deleted files
+    prove the cleanup happened before anything was written."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    stale = [
+        out / "report.json",
+        out / "report.txt",
+        out / "sample_roller.stl",
+    ]
+    for path in stale:
+        path.write_text("old junk", encoding="utf-8")
+    keep = out / "notes.txt"
+    keep.write_text("user data", encoding="utf-8")
+    assert main([str(img), "-o", str(out), "--blender", "Z:/no_such/blender.exe"]) == 3
+    capsys.readouterr()
+    for path in stale:
+        assert not path.exists(), f"stale file survived: {path.name}"
+    assert keep.is_file()
+
+
+def test_dense_picture_warns_about_triangles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dense noise picture warns about the estimated triangle count (the
+    real threshold is 3 M triangles; patched here to keep the test light)."""
+    monkeypatch.setattr(cli_module, "_DENSITY_WARN_TRIS", 1000)
+    rng = np.random.default_rng(7)
+    gray = rng.integers(0, 256, (100, 200)).astype(np.uint8)
+    img_arr = np.repeat(gray[..., None], 3, axis=2)
+    img = tmp_path / "noise.png"
+    Image.fromarray(img_arr, "RGB").save(img)
+    out = tmp_path / "out"
+    assert main([str(img), "-o", str(out), "--mask-only", "--quiet"]) == 0
+    report = _read_report(out)
+    assert any("三角面" in w for w in report["warnings"])
+
+
+def test_report_paths_stay_relative(tmp_path: Path) -> None:
+    """report.json carries no absolute paths: only the file name of the input
+    and output-folder-relative POSIX paths."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    assert main([str(img), "-o", str(out), "--mask-only"]) == 0
+    report = _read_report(out)
+    assert report["input"] == img.name
+    assert str(tmp_path) not in json.dumps(report)
+    outputs = report["outputs"]
+    assert outputs["stl"] == "sample_roller.stl"
+    assert outputs["ink_mask"] == "debug/ink_mask.png"
+    assert outputs["surface_mask"] == "debug/surface_mask.png"
+    assert outputs["job_json"] == "debug/job.json"
+    assert outputs["preview_print"] == "preview_print.png"
+    for value in outputs["previews"]:
+        assert not Path(value).is_absolute()
+    debug_job = json.loads((out / "debug" / "job.json").read_text(encoding="utf-8"))
+    assert Path(debug_job["outputs"]["stl"]).is_absolute()  # contract unchanged
+
+
+def test_oversized_source_is_refused_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(imaging, "MAX_SOURCE_PIXELS", 1000)
+    img = _make_image(tmp_path)  # 400x200 = 80000 px > 1000
+    code = main([str(img), "-o", str(tmp_path / "out"), "--mask-only"])
+    captured = capsys.readouterr()
+    blob = captured.out + captured.err
+    assert code == 2
+    assert "Traceback" not in blob
+    assert "像素" in blob
 
 
 # ----------------------------------------------------- full pipeline (Blender)

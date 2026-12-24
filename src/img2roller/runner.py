@@ -76,14 +76,41 @@ def _tail(text: str, lines: int = _TAIL_LINES) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def _decode_stream(value: bytes | str | None) -> str:
+    """Decode a captured subprocess stream with ``errors="replace"``."""
+    if not value:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _entry_location(read: Any) -> str:
+    """Install directory advertised by one uninstall-registry entry.
+
+    ``read(name)`` returns one string value of the entry (or ``""``).  An
+    entry that advertises neither ``InstallLocation`` nor ``DisplayIcon``
+    yields ``""`` and contributes nothing: the previous fallback turned an
+    empty location into ``.\\blender.exe``, i.e. a ``blender.exe`` sitting in
+    whatever the current directory happens to be.
+    """
+    location = read("InstallLocation").strip()
+    if not location:
+        icon = read("DisplayIcon").strip()
+        if icon:
+            location = str(Path(icon.split(",")[0].strip().strip('"')).parent)
+    return location
+
+
 def _registry_candidates() -> list[str]:
     """blender.exe paths advertised in the Windows uninstall registry.
 
     Scans ``HKLM``/``HKCU`` under both the native and the ``WOW6432Node``
     uninstall views; entries whose ``DisplayName`` starts with ``Blender``
     contribute ``<InstallLocation>\\blender.exe`` (falling back to the
-    directory of ``DisplayIcon``).  Best effort: missing registry access or
-    non-Windows platforms simply contribute nothing.
+    directory of ``DisplayIcon``; entries with neither are skipped).  Best
+    effort: missing registry access or non-Windows platforms contribute
+    nothing.
     """
     if sys.platform != "win32":
         return []
@@ -125,10 +152,7 @@ def _registry_candidates() -> list[str]:
                     with entry:
                         if not read_str(entry, "DisplayName").startswith("Blender"):
                             continue
-                        location = read_str(entry, "InstallLocation").strip()
-                        if not location:
-                            icon = read_str(entry, "DisplayIcon").strip()
-                            location = str(Path(icon.split(",")[0].strip().strip('"')).parent)
+                        location = _entry_location(lambda name: read_str(entry, name))
                         if location:
                             found.append(str(Path(location) / "blender.exe"))
     return found
@@ -143,19 +167,22 @@ def find_blender(explicit: str | None = None) -> str:
     """Find a blender executable; existence check only, never launched.
 
     Search order:
-      1. ``explicit`` -- must be an existing file, else ``FileNotFoundError``;
+      1. ``explicit`` -- must be an existing file (``~`` is expanded),
+         else ``FileNotFoundError``;
       2. environment variables ``IMG2ROLLER_BLENDER`` then ``BLENDER_PATH``
-         (only honoured when they point at an existing file);
+         (only honoured when they point at an existing file; ``~`` expanded);
       3. ``shutil.which("blender")``;
       4. the Windows uninstall registry (HKLM and HKCU, both views);
       5. ``C:\\Program Files\\Blender Foundation\\*\\blender.exe``.
 
-    Returns the path as a string.  Raises ``FileNotFoundError`` when nothing
-    usable turns up.
+    Returns an absolute, resolved path as a string (relative inputs are
+    resolved against the caller's current directory).  Raises
+    ``FileNotFoundError`` when nothing usable turns up.
     """
     if explicit is not None:
-        if Path(explicit).is_file():
-            return str(Path(explicit))
+        explicit_path = Path(explicit).expanduser()
+        if explicit_path.is_file():
+            return str(explicit_path.resolve())
         raise FileNotFoundError(f"Blender executable not found at the given path: {explicit}")
 
     candidates: list[str] = []
@@ -170,8 +197,9 @@ def find_blender(explicit: str | None = None) -> str:
     candidates.extend(_glob_candidates())
 
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(Path(candidate))
+        candidate_path = Path(candidate).expanduser()
+        if candidate and candidate_path.is_file():
+            return str(candidate_path.resolve())
     raise FileNotFoundError(
         "Could not find blender.exe automatically.  Pass the path explicitly "
         "(--blender <path>) or set the IMG2ROLLER_BLENDER environment variable "
@@ -188,15 +216,17 @@ def gpu_flags(backend: str | None) -> list[str]:
     triangles: empty or half-drawn previews at >= 1280x960,
     ``VK_ERROR_DEVICE_LOST``) while OpenGL renders the same frames complete.
     Blender falls back to its default backend where the requested one is
-    unavailable; macOS has neither, so nothing is passed there.
+    unavailable.  The backend is accepted case-insensitively ("OpenGL" works).
+    macOS has neither backend, so nothing is passed there for either value.
     """
     if backend in (None, "", "default"):
         return []
-    if backend not in ("opengl", "vulkan"):
+    normalized = backend.strip().lower()
+    if normalized not in ("opengl", "vulkan"):
         raise ValueError(f"unknown gpu backend: {backend!r}")
-    if backend == "opengl" and sys.platform == "darwin":
+    if sys.platform == "darwin":
         return []
-    return ["--gpu-backend", backend]
+    return ["--gpu-backend", normalized]
 
 
 def run_job(
@@ -215,22 +245,34 @@ def run_job(
 
     and decodes both output streams as UTF-8 (with ``errors="replace"``).  The
     subprocess runs with the job JSON's directory as its working directory, so
-    nothing is ever resolved against the caller's working directory.  The JSON
-    payload of the last ``IMG2ROLLER_JOB_OK`` line becomes
-    ``RunnerResult.stats``.  Raises ``FileNotFoundError`` when the script file
+    the ``script`` and ``blender`` inputs are resolved to absolute paths
+    against the *caller's* working directory before the command is built.
+    Nothing from the parent environment whose name starts with ``PYTHON`` is
+    passed to Blender (a poisoned ``PYTHONPATH`` must not reach Blender's own
+    interpreter).
+
+    Success is decided solely by the protocol line ``IMG2ROLLER_JOB_OK <json>``:
+    the JSON payload of the last such line becomes ``RunnerResult.stats``.  If
+    Blender exits non-zero *after* printing that line the run still counts as
+    successful, but the exit code is reported in ``RunnerResult.returncode``
+    for callers that care.  Raises ``FileNotFoundError`` when the script file
     is missing (the in-Blender ``blender_job.py`` may not exist yet),
-    ``TimeoutError`` when ``timeout`` seconds elapse, and :class:`JobFailed`
-    when no success line is printed or its JSON cannot be parsed.
+    ``TimeoutError`` when ``timeout`` seconds elapse (the message embeds the
+    tail of whatever Blender printed), and :class:`JobFailed` when no success
+    line is printed, its JSON cannot be parsed, or the payload is not a JSON
+    object.
     """
     if script is None:
         script = Path(__file__).with_name("blender_job.py")
-    script_path = Path(script)
+    script_path = Path(script).expanduser()
     if not script_path.is_file():
         raise FileNotFoundError(
             f"Blender job script not found: {script_path}.  It is provided by the "
             "img2roller.blender_job module, which has not been written yet."
         )
-    blender_exe = find_blender(blender)
+    script_path = script_path.resolve()
+    blender_exe = str(Path(find_blender(blender)).expanduser().resolve())
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
 
     with tempfile.TemporaryDirectory(prefix="img2roller_job_") as tmp:
         job_json = Path(tmp) / "job.json"
@@ -252,9 +294,19 @@ def run_job(
                 timeout=timeout,
                 creationflags=_CREATION_FLAGS,
                 cwd=str(job_json.parent),
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"Blender job did not finish within {timeout} seconds") from exc
+            details = [f"Blender job did not finish within {timeout} seconds."]
+            stdout_tail = _tail(_decode_stream(exc.stdout))
+            stderr_tail = _tail(_decode_stream(exc.stderr))
+            if stdout_tail:
+                details.append("--- last stdout lines ---")
+                details.append(stdout_tail)
+            if stderr_tail:
+                details.append("--- last stderr lines ---")
+                details.append(stderr_tail)
+            raise TimeoutError("\n".join(details)) from exc
         seconds = time.monotonic() - started
 
     stdout = completed.stdout.decode("utf-8", errors="replace")
@@ -297,6 +349,14 @@ def run_job(
             stderr=stderr,
             returncode=completed.returncode,
         ) from exc
+    if not isinstance(stats, dict):
+        raise JobFailed(
+            f"The payload after '{_OK_MARKER}' is not a JSON object: {ok_payload!r}\n"
+            f"--- last stdout lines ---\n{_tail(stdout)}",
+            stdout=stdout,
+            stderr=stderr,
+            returncode=completed.returncode,
+        )
 
     return RunnerResult(
         returncode=completed.returncode,

@@ -62,6 +62,21 @@ def test_load_image_unreadable_file_raises_with_name(tmp_path):
         imaging.load_image(tmp_path / "missing.png")
 
 
+def test_load_image_rejects_oversized_source(monkeypatch, tmp_path):
+    """Pictures above MAX_SOURCE_PIXELS are refused before any decoding."""
+    monkeypatch.setattr(imaging, "MAX_SOURCE_PIXELS", 1000)
+    big = np.zeros((40, 40, 3), np.uint8)  # 1600 px > 1000
+    p_big = tmp_path / "big.png"
+    Image.fromarray(big, "RGB").save(p_big)
+    with pytest.raises(ValueError, match="像素"):
+        imaging.load_image(p_big)
+    # below the cap nothing changes
+    small = np.full((20, 20, 3), (1, 2, 3), np.uint8)
+    p_small = tmp_path / "small.png"
+    Image.fromarray(small, "RGB").save(p_small)
+    assert imaging.load_image(p_small).shape == (20, 20, 3)
+
+
 # ---------------------------------------------------------------- ink_mask
 
 
@@ -155,6 +170,42 @@ def test_ink_mask_color_without_colors_raises():
         imaging.ink_mask(img, mode="color")
 
 
+def test_ink_mask_color_matches_broadcast_reference():
+    """The running-minimum colour loop must match the old C x H x W x 3 result."""
+    rng = np.random.default_rng(42)
+    img = rng.integers(0, 256, size=(17, 23, 3)).astype(np.uint8)
+    colors = [(10, 200, 30), (200, 10, 120), (90, 90, 90)]
+    tol = 95.0
+    mask = imaging.ink_mask(img, mode="color", ink_colors=colors, color_tol=tol)
+    px = img.astype(np.float32)
+    cs = np.asarray(colors, dtype=np.float32)
+    d2 = ((px[None, :, :, :] - cs[:, None, None, :]) ** 2).sum(axis=3)
+    dist = np.sqrt(d2.min(axis=0))
+    expected = np.zeros(img.shape[:2], np.uint8)
+    expected[dist < tol] = 255
+    assert np.array_equal(mask, expected)
+
+
+def test_ink_mask_validates_threshold():
+    img = np.full((4, 4, 3), 128, np.uint8)
+    for bad in (-1, 0, 255, 256, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.ink_mask(img, threshold=bad)
+
+
+def test_ink_mask_validates_blur_and_color_tol():
+    img = np.full((4, 4, 3), 128, np.uint8)
+    for bad in (-0.1, 100.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.ink_mask(img, blur_sigma=bad)
+    for bad in (-1, 256, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.ink_mask(img, mode="not-bg", color_tol=bad)
+    # the boundary values themselves stay legal
+    imaging.ink_mask(img, blur_sigma=100.0)
+    imaging.ink_mask(img, mode="not-bg", color_tol=255.0)
+
+
 def test_dominant_color_picks_majority_bucket():
     rgb = np.full((8, 8, 3), (200, 0, 100), np.uint8)
     rgb[0, 0] = (10, 250, 5)  # a single outlier pixel
@@ -210,6 +261,33 @@ def test_cleanup_empty_mask_returns_copy():
     )
     assert out.shape == (6, 7)
     assert not out.any()
+
+
+def test_cleanup_mask_validates_mm_per_px_and_mm_args():
+    mask = np.full((6, 6), 255, np.uint8)
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.cleanup_mask(mask, mm_per_px=bad)
+    for kwargs in (
+        {"dilate_mm": -1.0},
+        {"erode_mm": float("nan")},
+        {"min_line_mm": -0.5},
+        {"min_island_mm2": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            imaging.cleanup_mask(mask, mm_per_px=0.1, **kwargs)
+
+
+def test_cleanup_mask_refuses_kernel_radii_above_500_px():
+    mask = np.full((10, 10), 255, np.uint8)
+    with pytest.raises(ValueError, match="dilate_mm"):
+        imaging.cleanup_mask(mask, mm_per_px=0.1, dilate_mm=60.0)  # k = 600
+    with pytest.raises(ValueError, match="erode_mm"):
+        imaging.cleanup_mask(mask, mm_per_px=0.1, erode_mm=60.0)  # k = 600
+    with pytest.raises(ValueError, match="min_line_mm"):
+        imaging.cleanup_mask(mask, mm_per_px=0.1, min_line_mm=200.0)  # r = 1001
+    # just under the limit still works
+    imaging.cleanup_mask(mask, mm_per_px=0.1, dilate_mm=50.0)  # k = 500
 
 
 # -------------------------------------------------------------- mask_stats
@@ -413,6 +491,20 @@ def test_trace_empty_canvas_returns_empty_list():
     assert imaging.trace_components(canvas, MM) == []
 
 
+def test_trace_components_validates_arguments():
+    canvas = np.zeros((10, 10), np.uint8)
+    for bad_mm in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.trace_components(canvas, bad_mm)
+    with pytest.raises(ValueError):
+        imaging.trace_components(canvas, MM, upscale=0)
+    with pytest.raises(ValueError):
+        imaging.trace_components(canvas, MM, pad_px=-1)
+    for bad_eps in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.trace_components(canvas, MM, epsilon_px=bad_eps)
+
+
 # ---------------------------------------------------- render_print_preview
 
 
@@ -430,3 +522,11 @@ def test_render_print_preview_mirrors_and_scales(tmp_path):
     p2 = tmp_path / "preview_small.png"
     imaging.render_print_preview(canvas, p2, mm_per_px=MM, px_per_mm=5)
     assert Image.open(p2).size == (10, 5)  # 20 * 0.1 * 5 = 10, 10 * 0.1 * 5 = 5
+
+
+def test_render_print_preview_validates_mm_per_px(tmp_path):
+    canvas = np.zeros((5, 5), np.uint8)
+    p = tmp_path / "preview.png"
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            imaging.render_print_preview(canvas, p, mm_per_px=bad)

@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -43,6 +45,9 @@ _PRINT_ADVICE = (
     "打印建议：默认 upright 姿态直接切片；层高 0.10–0.16 mm；凸起高 0.42 mm；"
     "PLA/PETG 均可，TPU 更柔软贴纸；先把两根销钉插入滚筒两端的 Ø10 孔，再套上两个滚筒把。"
 )
+
+#: estimated triangle count above which the run warns about a huge STL
+_DENSITY_WARN_TRIS = 3_000_000
 
 
 # ------------------------------------------------------------------- helpers
@@ -91,6 +96,55 @@ def _find_assets_dir() -> Path | None:
     return None
 
 
+#: numeric options with a closed valid range: (option label, args attribute,
+#: low, high); ``None`` values (not given) are skipped
+_RANGE_RULES: tuple[tuple[str, str, float, float], ...] = (
+    ("--blur", "blur", 0.0, 100.0),
+    ("--color-tol", "color_tol", 0.0, 255.0),
+    ("--dilate-mm", "dilate_mm", 0.0, 50.0),
+    ("--erode-mm", "erode_mm", 0.0, 50.0),
+    ("--min-line-mm", "min_line_mm", 0.0, 50.0),
+    ("--min-island-mm2", "min_island_mm2", 0.0, 10_000.0),
+    ("--margin-mm", "margin_mm", 0.0, 500.0),
+)
+
+#: numeric options that must be a finite number in ``(0, max]`` when given
+#: (option label, args attribute, upper bound in mm — a 3D-printed roller is
+#: at most a few hundred millimetres, so these caps only cut off nonsense)
+_POSITIVE_RULES: tuple[tuple[str, str, float], ...] = (
+    ("--radius", "radius", 2000.0),
+    ("--length", "length", 2000.0),
+    ("--relief", "relief", 50.0),
+)
+
+
+def _validate_args(args: argparse.Namespace) -> str | None:
+    """Range/finite check of every numeric option.
+
+    Returns ``None`` when everything is fine, otherwise one Chinese error
+    message (printed by the caller, process exits with code 2).
+    """
+    for label, attr, low, high in _RANGE_RULES:
+        value = getattr(args, attr)
+        if value is None:
+            continue
+        if not math.isfinite(value) or not low <= value <= high:
+            return f"{label} 应在 {low:g} 到 {high:g} 之间，得到 {value}"
+    for label, attr, high in _POSITIVE_RULES:
+        value = getattr(args, attr)
+        if value is None:
+            continue
+        if not math.isfinite(value) or not 0 < value <= high:
+            return f"{label} 必须是大于 0 且不超过 {high:g} 的有限数，得到 {value}"
+    for label, attr in (("--width-mm", "width_mm"), ("--height-mm", "height_mm")):
+        value = getattr(args, attr)
+        if value is not None and not math.isfinite(value):
+            return f"{label} 必须是有限数，得到 {value}"
+    if not 1 <= args.repeat <= layout.MAX_REPEAT:
+        return f"--repeat 应在 1 到 {layout.MAX_REPEAT} 之间，得到 {args.repeat}"
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The full argument parser (Chinese help text with examples)."""
     parser = argparse.ArgumentParser(
@@ -121,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ink.add_argument(
         "--threshold", type=float, metavar="F",
-        help="仅 dark：固定灰度阈值 0–255（默认 Otsu 自动）",
+        help="仅 dark：固定灰度阈值（大于 0、小于 255；默认 Otsu 自动）",
     )
     ink.add_argument(
         "--bg-color", metavar="HEX",
@@ -172,9 +226,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--auto-body", action="store_true",
         help="尺寸放不下时自动加大滚筒半径/长度",
     )
-    roller.add_argument("--radius", type=float, metavar="R", help="滚筒半径 mm（默认 24.485）")
-    roller.add_argument("--length", type=float, metavar="L", help="滚筒长度 mm（默认 78）")
-    roller.add_argument("--relief", type=float, metavar="H", help="凸起高度 mm（默认 0.42）")
+    roller.add_argument(
+        "--radius", type=float, metavar="R",
+        help="滚筒半径 mm，大于 0 且不超过 2000（默认 24.485）",
+    )
+    roller.add_argument(
+        "--length", type=float, metavar="L",
+        help="滚筒长度 mm，大于 0 且不超过 2000（默认 78）",
+    )
+    roller.add_argument(
+        "--relief", type=float, metavar="H",
+        help="凸起高度 mm，大于 0 且不超过 50（默认 0.42）",
+    )
     roller.add_argument(
         "--relief-mode", choices=("raster", "vector"), default="raster",
         help="凸起生成方式：raster=按掩膜逐段生成，对任何图片都稳健（默认）；"
@@ -217,6 +280,8 @@ def _build_report(
     input_path: Path,
     img_w: int,
     img_h: int,
+    image_used_px: tuple[int, int],
+    out_dir: Path,
     args: argparse.Namespace,
     min_line_mm: float,
     body: contracts.BodySpec,
@@ -268,8 +333,11 @@ def _build_report(
     }
     return {
         "version": __version__,
-        "input": str(input_path),
+        # privacy: report.json is the file people attach when asking for help,
+        # so no user names or absolute folder paths go into it
+        "input": input_path.name,
         "image_px": [img_w, img_h],
+        "image_used_px": list(image_used_px),
         "options": options,
         "body": {
             "length": body.length,
@@ -298,11 +366,13 @@ def _build_report(
         "blender": blender_stats,
         "warnings": list(warnings),
         "outputs": {
-            "stl": job.outputs.stl,
-            "blend": job.outputs.blend,
+            "stl": _report_path(job.outputs.stl, out_dir),
+            "blend": _report_path(job.outputs.blend, out_dir) if job.outputs.blend else None,
             # only files that actually exist: a failed preview is simply absent
-            "previews": [p for p in job.outputs.previews if Path(p).is_file()],
-            **extra_outputs,
+            "previews": [
+                _report_path(p, out_dir) for p in job.outputs.previews if Path(p).is_file()
+            ],
+            **{key: _report_path(str(v), out_dir) for key, v in extra_outputs.items()},
         },
         "elapsed_seconds": round(elapsed, 2),
     }
@@ -359,6 +429,42 @@ def _list_out_files(out_dir: Path) -> list[str]:
     return sorted(str(p.relative_to(out_dir)).replace("\\", "/") for p in out_dir.rglob("*") if p.is_file())
 
 
+def _remove_stale_outputs(out_dir: Path, debug_dir: Path, name: str) -> None:
+    """Delete files a PREVIOUS run of this tool left in the output folder.
+
+    Only these known names are touched, and only when they are regular files
+    (a directory in their place is left alone — the later write will fail
+    loudly).  Anything else in the folder is never removed.
+    """
+    known = [
+        out_dir / f"{name}_roller.stl",
+        out_dir / f"{name}_roller.blend",
+        out_dir / f"{name}_roller.blend1",
+        *(out_dir / f"preview_roller_{i}.png" for i in (1, 2, 3)),
+        out_dir / "preview_print.png",
+        out_dir / "report.json",
+        out_dir / "report.txt",
+        *(out_dir / dst for dst in _ASSET_NAMES.values()),
+        debug_dir / "ink_mask.png",
+        debug_dir / "surface_mask.png",
+        debug_dir / "job.json",
+        debug_dir / "relief_mesh.npy",
+    ]
+    for path in known:
+        if path.is_file():
+            path.unlink()
+
+
+def _report_path(value: str, out_dir: Path) -> str:
+    """Paths inside the output folder are stored RELATIVE to it (POSIX style);
+    anything else is kept as it is."""
+    path = Path(value)
+    try:
+        return path.resolve().relative_to(out_dir).as_posix()
+    except ValueError:
+        return str(path)
+
+
 # ---------------------------------------------------------------------- main
 
 
@@ -374,6 +480,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     started = time.monotonic()
 
+    message = _validate_args(args)
+    if message is not None:
+        _err(message)
+        return 2
+
     input_path = Path(args.input)
     if not input_path.is_file():
         _err(f"找不到输入图片：{args.input}")
@@ -385,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         _err(str(exc))
         return 2
     img_h, img_w = int(rgb.shape[0]), int(rgb.shape[1])
+    orig_w, orig_h = img_w, img_h  # kept for the report when the picture gets resampled
 
     # ---- validate option combinations -------------------------------------
     if args.threshold is not None and args.mode != "dark":
@@ -436,12 +548,37 @@ def main(argv: list[str] | None = None) -> int:
             _err(str(exc))
             return 2
 
+    warnings: list[str] = []
     try:
         lay = layout.compute_layout(
             img_w, img_h, body,
             width_mm=args.width_mm, height_mm=args.height_mm,
             repeat=args.repeat, margin_mm=args.margin_mm,
         )
+        if lay.source_scale < 1.0:
+            # The canvas resolution was clamped: shrink the source picture so
+            # that one source pixel is exactly mm_per_px again and the mask
+            # can be pasted onto the canvas 1:1.
+            factor = lay.source_scale
+            new_w = max(1, int(img_w * factor))
+            new_h = max(1, int(img_h * factor))
+            rgb = cv2.resize(
+                np.ascontiguousarray(rgb), (new_w, new_h), interpolation=cv2.INTER_AREA
+            )
+            img_w, img_h = new_w, new_h
+            lay = layout.compute_layout(
+                img_w, img_h, body,
+                width_mm=args.width_mm, height_mm=args.height_mm,
+                repeat=args.repeat, margin_mm=args.margin_mm,
+            )
+            shrink_note = (
+                f"图片分辨率过高，已从 {orig_w}x{orig_h} 缩小到 {new_w}x{new_h}"
+                "（印刷精度仍足够，能大幅减小 STL 体积）"
+            )
+            if not args.quiet:
+                print(f"警告：{shrink_note}")
+            warnings.append(shrink_note)
+        warnings.extend(lay.warnings)
     except layout.LayoutError as exc:
         _err(str(exc))
         _err("提示：加 --auto-body 可自动放大滚筒；加 --mask-only 可以先不建模只看掩膜。")
@@ -455,7 +592,6 @@ def main(argv: list[str] | None = None) -> int:
     if min_line_mm is None:
         min_line_mm = 0.35 if args.mode == "outline" else 0.0
 
-    warnings: list[str] = list(lay.warnings)
     try:
         ink = imaging.ink_mask(
             rgb,
@@ -473,27 +609,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "dark" and not ink.any():
         warnings.append("dark 模式没有检测到油墨（掩膜为空）；可调 --threshold（如 --threshold 128）或加 --invert 反相。")
 
-    ink = imaging.cleanup_mask(
-        ink,
-        mm_per_px=lay.mm_per_px,
-        dilate_mm=args.dilate_mm,
-        erode_mm=args.erode_mm,
-        min_line_mm=min_line_mm,
-        min_island_mm2=args.min_island_mm2,
-    )
-    stats = imaging.mask_stats(ink, lay.mm_per_px)
+    try:
+        ink = imaging.cleanup_mask(
+            ink,
+            mm_per_px=lay.mm_per_px,
+            dilate_mm=args.dilate_mm,
+            erode_mm=args.erode_mm,
+            min_line_mm=min_line_mm,
+            min_island_mm2=args.min_island_mm2,
+        )
+        stats = imaging.mask_stats(ink, lay.mm_per_px)
+        canvas = imaging.surface_canvas(ink, lay)
+        if args.relief_mode == "vector":
+            components = imaging.trace_components(canvas, lay.mm_per_px)
+        else:  # raster: the mesh is built straight from the canvas below
+            components: list[contracts.Component] = []
+    except ValueError as exc:
+        _err(str(exc))
+        return 2
     if stats.thin_fraction > 0.2:
         warnings.append(
             f"约 {stats.thin_fraction * 100:.0f}% 的油墨细于 0.4 mm，细线可能印不出来或易断；可加 --min-line-mm 0.4。"
         )
     if stats.tiny_islands > 0:
         warnings.append(f"有 {stats.tiny_islands} 个小于 0.25 mm² 的碎点；可加 --min-island-mm2 0.25 去掉。")
-
-    canvas = imaging.surface_canvas(ink, lay)
-    if args.relief_mode == "vector":
-        components = imaging.trace_components(canvas, lay.mm_per_px)
-    else:  # raster: the mesh is built straight from the canvas below
-        components: list[contracts.Component] = []
+    est_tris = int(np.count_nonzero(canvas)) * 33 // 10
+    if est_tris > _DENSITY_WARN_TRIS:
+        est_mb = est_tris * 50 / (1024.0 * 1024.0)
+        warnings.append(
+            f"图案非常密集：预计约 {est_tris} 个三角面，STL 文件可能达 {est_mb:.0f} MB；"
+            "建议改用分辨率更低的图片，否则建模和切片都会很慢。"
+        )
 
     # ---- output directory and debug files ----------------------------------
     input_path = input_path.resolve()
@@ -504,16 +650,22 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         debug_dir = out_dir / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
+        # a failed earlier run must not leave a mix of old and new outputs
+        _remove_stale_outputs(out_dir, debug_dir, input_path.stem)
     except OSError as exc:
-        _err(f"输出目录创建失败：{exc}")
+        _err(f"输出目录准备失败：{exc}")
         return 2
 
     name = input_path.stem
     ink_mask_png = debug_dir / "ink_mask.png"
     surface_mask_png = debug_dir / "surface_mask.png"
     preview_print = out_dir / "preview_print.png"
-    _save_mask_png(ink, ink_mask_png)
-    _save_mask_png(canvas, surface_mask_png)
+    try:
+        _save_mask_png(ink, ink_mask_png)
+        _save_mask_png(canvas, surface_mask_png)
+    except OSError as exc:
+        _err(f"写调试掩膜失败：{exc}")
+        return 2
     try:
         imaging.render_print_preview(
             canvas, preview_print, mm_per_px=lay.mm_per_px, ink_color=ink_rgb
@@ -536,7 +688,11 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             _err(f"光栅凸起网格生成失败：{exc}")
             return 2
-        np.save(relief_mesh_path, mesh)
+        try:
+            np.save(relief_mesh_path, mesh)
+        except OSError as exc:
+            _err(f"写凸起网格文件失败：{exc}")
+            return 2
 
     # ---- job spec (written even for --mask-only, so it can be inspected) ---
     stl_path = out_dir / f"{name}_roller.stl"
@@ -565,7 +721,11 @@ def main(argv: list[str] | None = None) -> int:
         _err(f"任务参数不合法：{exc}")
         return 2
     job_json = debug_dir / "job.json"
-    job.write_json(job_json)
+    try:
+        job.write_json(job_json)
+    except OSError as exc:
+        _err(f"写任务文件失败：{exc}")
+        return 2
 
     blender_stats: dict[str, Any] | None = None
     if args.mask_only:
@@ -616,13 +776,22 @@ def main(argv: list[str] | None = None) -> int:
         "job_json": str(job_json),
     }
     if blender_stats is not None:
+        # report.json gets attached when people ask for help: keep it free of
+        # absolute paths (user names, folder layout)
+        for entry in blender_stats.get("previews", []):
+            if isinstance(entry, dict) and "path" in entry:
+                entry["path"] = _report_path(str(entry["path"]), out_dir)
         assets_dir = _find_assets_dir()
         if assets_dir is None:
             warnings.append("没有找到 assets/ 下的配套把手和销钉，输出目录里缺少这几个文件。")
         else:
             for src_name, dst_name in _ASSET_NAMES.items():
                 dst = out_dir / dst_name
-                shutil.copyfile(assets_dir / src_name, dst)
+                try:
+                    shutil.copyfile(assets_dir / src_name, dst)
+                except OSError as exc:
+                    _err(f"复制配套把手/销钉失败：{exc}")
+                    return 2
                 extra_outputs[dst_name] = str(dst)
 
     elapsed = time.monotonic() - started
@@ -633,8 +802,10 @@ def main(argv: list[str] | None = None) -> int:
         relief_components = len(components)
     report = _build_report(
         input_path=input_path,
-        img_w=img_w,
-        img_h=img_h,
+        img_w=orig_w,
+        img_h=orig_h,
+        image_used_px=(img_w, img_h),
+        out_dir=out_dir,
         args=args,
         min_line_mm=min_line_mm,
         body=body,
@@ -649,10 +820,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     report_json = out_dir / "report.json"
     report_txt = out_dir / "report.txt"
-    report_json.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    report_txt.write_text(_report_text(report), encoding="utf-8")
+    try:
+        report_json.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        report_txt.write_text(_report_text(report), encoding="utf-8")
+    except OSError as exc:
+        _err(f"写报告文件失败：{exc}")
+        return 2
 
     # ---- console summary ----------------------------------------------------
     if args.quiet:

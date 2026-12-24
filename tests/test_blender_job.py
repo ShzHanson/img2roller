@@ -255,6 +255,143 @@ def block(mask: np.ndarray, s0: float, s1: float, a0: float, a1: float) -> np.nd
 # ------------------------------------------------------------------- tests
 
 
+def test_zero_length_loop_skipped_as_empty_fill(tmp_path):
+    """A zero-length outer loop (three identical points) makes Blender's 2D
+    curve fill produce a mesh with no shell at all (2 loose verts, 0 faces):
+    the component must be skipped with its area, not counted as built.
+
+    (A merely collinear loop is NOT empty: Blender builds a degenerate 5-face
+    tube from it, which the subdivision breaker rejects - a different skip.)
+    """
+    comp = contracts.Component(
+        outer=[(10.0, 0.0), (10.0, 0.0), (10.0, 0.0)], area_mm2=42.0
+    )
+    job, _ = write_job(tmp_path, "emptyfill", [comp])
+    proc, _ = run_job(job)
+    payload = ok_payload(proc)
+
+    assert payload["components_built"] == 0
+    assert payload["components_skipped"] == 1
+    assert any(
+        "component 0" in w and "skipped" in w for w in payload["warnings"]
+    ), f"no skip warning: {payload['warnings']}"
+    assert any(
+        "curve fill produced an empty mesh" in w for w in payload["warnings"]
+    ), f"no empty-mesh reason: {payload['warnings']}"
+    assert any("area_mm2=42.00" in w for w in payload["warnings"])
+    # the body alone is still exported
+    assert payload["triangles"] == 2 * BODY.segments * len(BODY.profile())
+
+
+def test_empty_fill_raises_and_leaves_no_datablocks(tmp_path):
+    """make_relief_bm on the zero-length loop raises ReliefNotClosed with the
+    empty-mesh message and leaves no object/curve/mesh named like the
+    component behind.
+
+    (The planned monkeypatch of bpy.data.meshes.new_from_object is impossible
+    in this Blender: it is an unpatchable bpy_prop_collection attribute, so
+    the guard is exercised through the real degenerate input instead.)
+    """
+    code = (
+        _import_blender_job_code()
+        + "import bpy, json\n"
+        + "comp = bj.contracts.Component(outer=[(10.0, 0.0), (10.0, 0.0), (10.0, 0.0)])\n"
+        + "res = {}\n"
+        + "try:\n"
+        + "    bm = bj.make_relief_bm(comp, 'relief_0', bj.contracts.BodySpec(), bj.contracts.ReliefSpec())\n"
+        + "    res['raised'] = False\n"
+        + "    bm.free()\n"
+        + "except bj.ReliefNotClosed as exc:\n"
+        + "    res['raised'] = True\n"
+        + "    res['msg'] = str(exc)\n"
+        + "res['leftovers'] = [d.name for coll in (bpy.data.objects, bpy.data.curves, bpy.data.meshes)\n"
+        + "                    for d in coll if 'relief_0' in d.name]\n"
+        + "print('EMPTYFILL ' + json.dumps(res))\n"
+    )
+    payload = _json_line(run_blender_code(code), "EMPTYFILL ")
+
+    assert payload["raised"] is True, payload
+    assert payload["msg"] == "curve fill produced an empty mesh"
+    assert payload["leftovers"] == [], f"leftover datablocks: {payload['leftovers']}"
+
+
+def test_subdivision_teardown_leaves_no_open_edge(tmp_path):
+    """A stray face injected after every real subdivide_edges call leaves edges
+    without two faces: make_relief_bm must catch that AFTER the subdivision
+    loop with an 'after subdivision' ReliefNotClosed (the pre-subdivision
+    check sees a healthy fill and passes)."""
+    code = (
+        _import_blender_job_code()
+        + "import bmesh, bpy, json\n"
+        + "real_subdiv = bmesh.ops.subdivide_edges\n"
+        + "def fake_subdiv(bm, *args, **kwargs):\n"
+        + "    real_subdiv(bm, *args, **kwargs)\n"
+        + "    v1 = bm.verts.new((0.0, 0.0, 0.0))\n"
+        + "    v2 = bm.verts.new((0.5, 0.0, 0.0))\n"
+        + "    v3 = bm.verts.new((0.0, 0.5, 0.0))\n"
+        + "    bm.faces.new((v1, v2, v3))\n"
+        + "bmesh.ops.subdivide_edges = fake_subdiv\n"
+        + "comp = bj.contracts.Component(outer=[(10.0, -3.0), (40.0, -3.0), (40.0, 3.0), (10.0, 3.0)])\n"
+        + "res = {}\n"
+        + "try:\n"
+        + "    bm = bj.make_relief_bm(comp, 'stray', bj.contracts.BodySpec(), bj.contracts.ReliefSpec())\n"
+        + "    bm.free()\n"
+        + "    res['raised'] = False\n"
+        + "except bj.ReliefNotClosed as exc:\n"
+        + "    res['raised'] = True\n"
+        + "    res['msg'] = str(exc)\n"
+        + "res['leftovers'] = [d.name for coll in (bpy.data.objects, bpy.data.curves, bpy.data.meshes)\n"
+        + "                    for d in coll if 'stray' in d.name]\n"
+        + "print('STRAY ' + json.dumps(res))\n"
+    )
+    payload = _json_line(run_blender_code(code), "STRAY ")
+
+    assert payload["raised"] is True, payload
+    assert "edges without exactly 2 faces after subdivision" in payload["msg"], (
+        f"wrong reason: {payload['msg']}"
+    )
+    assert payload["leftovers"] == [], f"leftover datablocks: {payload['leftovers']}"
+
+
+def test_ensure_nonempty_guard(tmp_path):
+    """ensure_nonempty raises ValueError('empty mesh: nothing was built') on an
+    empty bmesh and passes on a non-empty one; run() wires it in before the
+    bounds (a simulated body-less build fails the job with exactly that error
+    instead of writing +/-inf bbox stats)."""
+    job, _ = write_job(tmp_path, "emptyrun", [])
+    code = (
+        _import_blender_job_code()
+        + "import bmesh, json\n"
+        + "res = {}\n"
+        + "bm = bmesh.new()\n"
+        + "try:\n"
+        + "    bj.ensure_nonempty(bm)\n"
+        + "    res['guard_raises'] = False\n"
+        + "except ValueError as exc:\n"
+        + "    res['guard_raises'] = True\n"
+        + "    res['guard_msg'] = str(exc)\n"
+        + "bm.verts.new((0.0, 0.0, 0.0))\n"
+        + "bj.ensure_nonempty(bm)\n"
+        + "res['nonempty_ok'] = True\n"
+        + "bm.free()\n"
+        + "bj.build_body_bm = lambda body: bmesh.new()\n"
+        + "try:\n"
+        + f"    bj.run(['--', {str(job)!r}])\n"
+        + "    res['run_raises'] = False\n"
+        + "except ValueError as exc:\n"
+        + "    res['run_raises'] = True\n"
+        + "    res['run_msg'] = str(exc)\n"
+        + "print('NONEMPTY ' + json.dumps(res))\n"
+    )
+    payload = _json_line(run_blender_code(code), "NONEMPTY ")
+
+    assert payload["guard_raises"] is True, payload
+    assert payload["guard_msg"] == "empty mesh: nothing was built"
+    assert payload["nonempty_ok"] is True
+    assert payload["run_raises"] is True, payload
+    assert payload["run_msg"] == "empty mesh: nothing was built"
+
+
 def _assert_blend_header(path: Path) -> None:
     """Blender >= 4.2 saves zstd-compressed .blend by default; accept both."""
     head = path.read_bytes()[:8]

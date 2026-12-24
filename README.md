@@ -29,6 +29,8 @@
   - `not-bg`：与背景色不同的部分都上墨。背景干净、想把浅色元素也印出来时用；`--bg-color` 可指定背景色。
   - `color`：只把指定颜色上墨（`--ink-color`，可多个），适合分色印刷或只取某一种颜色。
   - `outline`：只印轮廓线（线稿风格，类似本项目提供的参考滚筒）。
+- **分辨率够用就好**：印刷需要的信息量有限，分辨率过高的图片会被自动缩小（内部画布最多 400 万像素，约 0.05 mm 一个像素，远细于 0.4 mm 的喷嘴能印出的细节），既不影响印刷效果，又避免内存占用和 STL 体积失控。超过 5000 万像素的图片会被拒绝并提示先缩小。
+- **重复生成不会留尾巴**：往同一个输出目录再次生成时，会先清掉上一次本工具生成的文件，不会出现新旧结果混在一起的情况。
 
 ## 安装
 
@@ -37,7 +39,10 @@
 3. 双击 `setup_env.bat`。它会自动完成：
    - 在项目目录创建 `.venv` 虚拟环境（已存在就直接复用，可以重复运行）；
    - 安装 numpy / OpenCV / Pillow 以及本项目（开发模式）；
+   - 检查虚拟环境里的 Python 是否在 3.11 以上；
    - 检查能否自动找到 Blender——找不到只是提醒，不算失败。
+
+   `setup_env.bat` 默认通过清华大学的 PyPI 镜像（`pypi.tuna.tsinghua.edu.cn`）安装依赖，国内速度快。海外用户或想用官方源，先设置环境变量 `PIP_INDEX_URL`（例如 `https://pypi.org/simple`）再运行。
 
 ## 用法
 
@@ -90,23 +95,25 @@
 | `INPUT` | 图片路径（PNG/JPG/WebP 等） |
 | `-o/--out DIR` | 输出目录，默认 `<图片所在目录>/<图片名>_roller/` |
 | `--mode {dark,not-bg,color,outline}` | 上墨方式，默认 `dark` |
-| `--threshold F` | 仅 dark：固定阈值（默认 Otsu 自动） |
+| `--threshold F` | 仅 dark：固定阈值，大于 0、小于 255（默认 Otsu 自动） |
 | `--bg-color HEX` | 仅 not-bg：背景色，默认自动取主色 |
 | `--ink-color HEX [HEX ...]` | 仅 color：要上墨的颜色 |
-| `--color-tol F` | not-bg/color 的颜色容差，默认 60 |
-| `--invert`、`--blur F` | 掩膜反相、阈值前高斯模糊 |
+| `--color-tol F` | not-bg/color 的颜色容差，0–255，默认 60 |
+| `--invert`、`--blur F` | 掩膜反相、阈值前高斯模糊（`F` 为 0–100） |
 | `--dilate-mm F`、`--erode-mm F`、`--min-line-mm F`、`--min-island-mm2 F` | 掩膜清理，默认全 0；outline 模式下 `--min-line-mm` 未指定时自动 0.35 |
 | `--relief-mode {raster,vector}` | 凸起生成方式，默认 `raster`：按掩膜逐段直接生成凸起网格，对任何图片都稳健（三角形数量与图片复杂度成正比，复杂图片约几十 MB 的 STL）；`vector` 为**实验性**：先把掩膜描迹成轮廓多边形再填充挤出，边缘更圆滑、文件更小，但复杂图案常因轮廓自相接触而建不出（部件被警告并跳过），仅供测试简单图形 |
 | `--gpu-backend {auto,opengl,vulkan,default}` | 预览渲染用的 Blender 显卡后端，默认 `auto`：Windows/Linux 用 `opengl`（核显上比 Vulkan 稳，实测大网格在 Vulkan 下画面空白或只画一半），macOS 用 Blender 默认；`default` 表示完全不传该参数、由 Blender 自己决定 |
 | `--fit` / `--width-mm W` / `--height-mm H` | 印出尺寸，默认 `--fit`；W、H 是单份图印在纸上的尺寸 |
-| `--repeat N`（默认 1）、`--margin-mm M`（默认 1.0） | 绕圈重复份数、轴向边距 |
+| `--repeat N`（默认 1，最多 1000）、`--margin-mm M`（默认 1.0） | 绕圈重复份数、轴向边距 |
 | `--auto-body` | 尺寸放不下时自动加大滚筒半径/长度 |
-| `--radius R`、`--length L`、`--relief H` | 改滚筒尺寸，默认 = 参考滚筒 |
+| `--radius R`、`--length L`、`--relief H` | 改滚筒尺寸，默认 = 参考滚筒；半径和长度不超过 2000 mm，凸起高不超过 50 mm |
 | `--orientation {upright,flat}` | STL 姿态，默认 `upright` |
 | `--no-blend`、`--no-render`、`--mask-only` | 不存 .blend / 不渲染 / 不调用 Blender（只出掩膜和预览） |
 | `--blender PATH` | blender.exe 路径 |
 | `--ink-rgb R,G,B` | 油墨颜色，默认 `29,56,110`：既是纸面预览的油墨色，也是三张滚筒预览里凸起部分的颜色 |
 | `--quiet` | 少打印 |
+
+所有数值参数都有合理范围，越界时会给出明确的中文错误并以退出码 `2` 结束。
 
 ### 输出文件表
 
@@ -126,6 +133,8 @@
 `--mask-only` 时不调用 Blender，输出里没有 STL、.blend 和滚筒渲染。
 
 渲染失败的滚筒预览不会生成文件（输出目录里直接缺失），`report.json` 的 `blender.previews` 里记录了每一张的尝试结果，每条包含 `path`、`ok`、`resolution`、`attempts`、`reason`；`outputs.previews` 只列出真正存在的预览文件。
+
+`report.json` 里的路径都相对于输出目录，`input` 只记文件名——把它发给别人排查问题时，不会暴露你的用户名和目录结构。
 
 ## 打印与装配建议
 
@@ -170,6 +179,10 @@
 | 想要多色 | 每种颜色各做一个滚筒：用 `--mode color --ink-color` 分别取色打印，套色时逐个滚印 |
 | 图案边缘太毛糙 | `--blur 1`（阈值前先做高斯模糊） |
 | Mask 全空（什么都没选中） | 试 `--threshold` 给 dark 模式指定固定阈值，或加 `--invert` 反相 |
+| 提示图片太大（超过 5000 万像素） | 先用图片工具缩小，长边约 2600 像素就足够印刷了 |
+| 提示“图片分辨率过高，已自动缩小” | 正常现象，不需要处理：印刷精度不受影响，STL 反而更小；提示里给出了缩小后的尺寸 |
+| 提示参数超出范围（退出码 2） | 按提示调整。例如 `--repeat` 最多 1000，`--blur` 为 0–100，`--color-tol` 为 0–255 |
+| 提示“图案很密，三角面很多” | STL 会比较大、生成较慢；可以换分辨率较低的图片，或用 `--min-island-mm2` 去掉碎点 |
 
 ## 给开发者
 

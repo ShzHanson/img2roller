@@ -128,6 +128,24 @@ class BodySpec:
         ]
 
     def validate(self) -> None:
+        values = {
+            "length": self.length,
+            "bore_radius": self.bore_radius,
+            "end_face_radius": self.end_face_radius,
+            "neck_radius": self.neck_radius,
+            "neck_step_radius": self.neck_step_radius,
+            "radius": self.radius,
+            "relief_height": self.relief_height,
+            "chamfer_end": self.chamfer_end,
+            "neck_end": self.neck_end,
+            "lip_end": self.lip_end,
+            "segments": self.segments,
+        }
+        # a hand-edited job.json can carry NaN / Infinity (Python's json accepts
+        # them) and every comparison below is False for NaN
+        bad = [f"{k}={v!r}" for k, v in values.items() if not math.isfinite(v)]
+        if bad:
+            raise ValueError(f"body dimensions must be finite numbers, got {', '.join(bad)}")
         if self.length <= 2 * self.lip_end:
             raise ValueError(f"body length {self.length} must exceed 2 * lip_end")
         radii = [
@@ -149,8 +167,13 @@ class BodySpec:
             )
         if self.relief_height <= 0:
             raise ValueError("relief_height must be positive")
-        if self.segments < 64:
-            raise ValueError("segments must be at least 64")
+        if self.relief_height >= self.radius:
+            # taller than that and the sunk shells would reach the axis
+            raise ValueError(
+                f"relief_height {self.relief_height} must be smaller than the barrel radius {self.radius}"
+            )
+        if not 64 <= self.segments <= 20_000:
+            raise ValueError(f"segments must be between 64 and 20000, got {self.segments!r}")
 
 
 @dataclass
@@ -162,6 +185,8 @@ class ReliefSpec:
     max_edge: float = 0.8
 
     def validate(self) -> None:
+        if not (math.isfinite(self.sink) and math.isfinite(self.max_edge)):
+            raise ValueError(f"relief values must be finite numbers, got sink={self.sink!r}, max_edge={self.max_edge!r}")
         if self.sink < 0:
             raise ValueError("relief sink must not be negative")
         if self.max_edge <= 0.05:
@@ -219,6 +244,12 @@ class JobSpec:
             raise ValueError(f"ink_rgb must be three ints in 0..255 or None, got {self.ink_rgb!r}")
         self.body.validate()
         self.relief.validate()
+        if self.body.relief_height + self.relief.sink >= self.body.top_radius:
+            # the shells span [radius - sink, radius + relief_height]: kept inside the barrel
+            raise ValueError(
+                f"relief_height + sink ({self.body.relief_height} + {self.relief.sink}) must be smaller "
+                f"than the ink surface radius {self.body.top_radius}"
+            )
         if self.relief_mesh is not None and not self.relief_mesh:
             raise ValueError("relief_mesh must be None or a file path")
         # The job runs inside Blender, which has its own working directory: a

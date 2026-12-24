@@ -13,7 +13,21 @@ from dataclasses import dataclass
 
 from . import contracts
 
-__all__ = ["LayoutError", "Layout", "compute_layout", "fit_body"]
+__all__ = [
+    "MAX_CANVAS_PIXELS",
+    "MAX_REPEAT",
+    "LayoutError",
+    "Layout",
+    "compute_layout",
+    "fit_body",
+]
+
+#: upper bound for the surface canvas in pixels.  The relief mesh costs about
+#: 3.3 triangles per ink pixel, so a solid picture on a full canvas is ~13 M
+#: triangles; a typical 25 % ink picture stays near ~3 M.
+MAX_CANVAS_PIXELS = 4_000_000
+#: hard limit for the number of copies around the roller
+MAX_REPEAT = 1000
 
 
 class LayoutError(ValueError):
@@ -36,6 +50,11 @@ class Layout:
     print_height_mm: float
     #: human-readable Chinese hints (low source resolution, tiny print, ...)
     warnings: tuple[str, ...]
+    #: factor (<= 1.0) by which the SOURCE picture must be reduced so that one
+    #: source pixel is exactly ``mm_per_px`` and the canvas can paste the mask
+    #: 1:1.  1.0 means the source is used at its native resolution (no
+    #: resolution clamping happened).
+    source_scale: float = 1.0
 
 
 def compute_layout(
@@ -57,8 +76,18 @@ def compute_layout(
     """
     if img_w <= 0 or img_h <= 0:
         raise ValueError(f"图片尺寸必须是正数，得到 {img_w}x{img_h}")
-    if repeat < 1:
-        raise ValueError(f"repeat 至少为 1，得到 {repeat}")
+    if not isinstance(repeat, int) or isinstance(repeat, bool) or not 1 <= repeat <= MAX_REPEAT:
+        raise LayoutError(
+            f"repeat 必须是 1 到 {MAX_REPEAT} 之间的整数，得到 {repeat!r}；"
+            "份数太多会超出画布大小限制，请减小 --repeat。"
+        )
+    for arg_name, value in (
+        ("width_mm", width_mm),
+        ("height_mm", height_mm),
+        ("margin_mm", margin_mm),
+    ):
+        if value is not None and not math.isfinite(value):
+            raise ValueError(f"{arg_name} 必须是有限数，得到 {value}")
     if width_mm is not None and width_mm <= 0:
         raise ValueError(f"width_mm 必须是正数，得到 {width_mm}")
     if height_mm is not None and height_mm <= 0:
@@ -77,27 +106,46 @@ def compute_layout(
         p_target = height_mm / img_h
     else:
         p_target = min((band - 2.0 * margin_mm) / img_h, circ / (repeat * img_w))
-    if p_target <= 0:
+    if not math.isfinite(p_target) or p_target <= 0:
         raise LayoutError(
             f"边距 {margin_mm:.1f} mm 太大，可印带（{band:.1f} mm）里放不下任何内容；请减小边距。"
         )
 
-    canvas_w = max(4, round(circ / p_target))
+    # Clamp the resolution so the canvas stays within MAX_CANVAS_PIXELS: the
+    # canvas area is circ * band / p^2 pixels, so p_floor is the coarsest
+    # resolution whose canvas still fits the cap exactly.  Finer requests
+    # (huge --repeat, tiny --width-mm, gigantic --length) are clamped to it,
+    # and source_scale records how much the source picture must shrink.
+    p_floor = math.sqrt(circ * band / MAX_CANVAS_PIXELS)
+    clamped = p_target < p_floor
+    p = max(p_target, p_floor)
+    canvas_w = max(4, round(circ / p))
     p = circ / canvas_w  # exact by construction: canvas_w * p == circ
     canvas_h = max(4, round(band / p))
+    # rounding can push the product a hair over the cap (and an extreme
+    # band/width ratio can blow up one side alone); shave the sides so the
+    # cap always holds while canvas_w * p stays exactly one circumference
+    if canvas_w * canvas_h > MAX_CANVAS_PIXELS:
+        canvas_h = min(canvas_h, max(4, MAX_CANVAS_PIXELS // canvas_w))
+        if canvas_w * canvas_h > MAX_CANVAS_PIXELS:
+            canvas_w = max(4, MAX_CANVAS_PIXELS // canvas_h)
+            p = circ / canvas_w
+    source_scale = min(1.0, p_target / p) if clamped else 1.0
 
-    # explicit sizes must fit; 1% slack absorbs the canvas rounding.  Without
-    # width_mm the total width follows from the scale set by height_mm.
-    need_circ = repeat * width_mm if width_mm is not None else repeat * img_w * p
+    # explicit sizes must fit; 1% slack absorbs the canvas rounding.  The fit
+    # checks use the REQUESTED resolution p_target: the resolution clamp only
+    # limits print fineness (the CLI resamples the source accordingly), not
+    # how many copies fit around the roller.
+    need_circ = repeat * width_mm if width_mm is not None else repeat * img_w * p_target
     if need_circ > circ * 1.01:
         raise LayoutError(
             f"图片太宽：{repeat} 份共需 {need_circ:.1f} mm，"
             f"超过滚筒一圈的周长 {circ:.1f} mm。"
             "请减小 --width-mm 或 --repeat，或者加大滚筒半径（--auto-body）。"
         )
-    if (width_mm is not None or height_mm is not None) and img_h * p > band * 1.01:
+    if (width_mm is not None or height_mm is not None) and img_h * p_target > band * 1.01:
         raise LayoutError(
-            f"图片太高：需要 {img_h * p:.1f} mm，超过可印带长度 {band:.1f} mm。"
+            f"图片太高：需要 {img_h * p_target:.1f} mm，超过可印带长度 {band:.1f} mm。"
             "请减小宽度、加长滚筒（--length / --auto-body），"
             "或改用默认适配（不指定 --width-mm / --height-mm）。"
         )
@@ -106,8 +154,8 @@ def compute_layout(
     y0 = round((canvas_h - img_h) / 2)
     copies = tuple((round(step * (i + 0.5) - img_w / 2), y0) for i in range(repeat))
 
-    print_w = img_w * p
-    print_h = img_h * p
+    print_w = img_w * p_target
+    print_h = img_h * p_target
     warns: list[str] = []
     if p > 0.25:
         warns.append(
@@ -128,6 +176,7 @@ def compute_layout(
         print_width_mm=print_w,
         print_height_mm=print_h,
         warnings=tuple(warns),
+        source_scale=source_scale,
     )
 
 

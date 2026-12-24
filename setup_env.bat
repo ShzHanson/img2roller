@@ -38,6 +38,15 @@ exit /b 1
 
 :venv_ok
 
+rem ---- verify the venv interpreter is new enough ---------------------------
+rem (%~dp0 so this works no matter which directory the script was started from)
+"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+if errorlevel 1 (
+    echo ERROR: the .venv was created with an older Python. img2roller needs Python 3.11 or newer.
+    echo        Delete the .venv folder, install a newer Python and run this script again.
+    exit /b 1
+)
+
 rem ---- [2/4] install the project (editable) + dependencies -----------------
 echo [2/4] Installing img2roller and dependencies ...
 pushd "%~dp0"
