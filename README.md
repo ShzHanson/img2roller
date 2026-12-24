@@ -195,3 +195,7 @@ tools/           测量与验收脚本：measure_parts.py（量参考件）、ve
 ```
 .\.venv\Scripts\python.exe -X utf8 -m pytest tests
 ```
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)，可自由使用、修改和分发。
