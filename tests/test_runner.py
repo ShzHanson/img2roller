@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -258,23 +259,73 @@ def test_run_job_rejects_non_object_ok_payload(tmp_path: Path) -> None:
     assert "[1, 2, 3]" in str(excinfo.value)
 
 
+#: In-Blender probe shared by the poison tests: it reports every environment
+#: variable Blender actually received whose name starts with ``PYTHON`` or
+#: whose name/value carries the poison marker, then the standard OK line.
+_POISON_PROBE = (
+    "import json, os\n"
+    "seen = sorted(k for k, v in os.environ.items()\n"
+    "              if k.upper().startswith('PYTHON') or 'IMG2ROLLER_POISON_TEST' in k + v)\n"
+    "print('POISONLEAK ' + json.dumps(seen))\n"
+    "print('IMG2ROLLER_JOB_OK {}')\n"
+)
+
+
+def _poison_seen(stdout: str) -> list[str]:
+    """Parse the ``POISONLEAK <json>`` line the probe printed inside Blender."""
+    for line in stdout.splitlines():
+        if line.startswith("POISONLEAK "):
+            return json.loads(line[len("POISONLEAK "):])
+    raise AssertionError(f"no POISONLEAK line in Blender stdout:\n{stdout[-2000:]}")
+
+
 def test_run_job_does_not_leak_python_env_to_blender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A poisoned PYTHONPATH must never reach Blender's own interpreter."""
-    script = _write_script(
-        tmp_path,
-        "envprobe_job.py",
-        "import json, os\n"
-        "leaked = [k for k in os.environ\n"
-        "          if k.upper().startswith('PYTHON')\n"
-        "          and 'IMG2ROLLER_POISON_TEST' in os.environ[k]]\n"
-        "print('POISONLEAK ' + json.dumps(leaked))\n"
-        "print('IMG2ROLLER_JOB_OK {}')\n",
-    )
-    monkeypatch.setenv("PYTHONPATH", r"D:\Zcode\_fixA\poisoned")
+    """A poisoned PYTHONPATH must never reach Blender's own interpreter.
+
+    The control variable proves the probe really reads Blender's environment:
+    its name carries the poison marker but is not ``PYTHON*``, so the runner
+    keeps it -- if the probe reported nothing at all, this test would pass
+    vacuously even for a runner that never strips.  The reported list must
+    therefore be exactly the control variable, with no ``PYTHON*`` name in it.
+    """
+    script = _write_script(tmp_path, "envprobe_job.py", _POISON_PROBE)
+    poison = tmp_path / "IMG2ROLLER_POISON_TEST" / "poisoned"
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    monkeypatch.setenv("IMG2ROLLER_POISON_TEST_CONTROL", "1")
     result = run_job(_make_job(tmp_path), script=script)
-    assert "POISONLEAK []" in result.stdout
+    assert _poison_seen(result.stdout) == ["IMG2ROLLER_POISON_TEST_CONTROL"]
+
+
+def test_poison_probe_detects_a_leaking_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe above must catch a runner that skips the PYTHON* stripping.
+
+    ``leaking_run`` wraps the real ``subprocess.run`` in memory (no source
+    file is touched) and copies the caller's PYTHONPATH into the stripped
+    environment dict, so Blender sees it.  Together with the clean-runner
+    test this proves the probe is sensitive: a leaking runner is reported,
+    a clean one is not, so the test above cannot pass vacuously.
+    """
+    script = _write_script(tmp_path, "envprobe_job.py", _POISON_PROBE)
+    poison = tmp_path / "IMG2ROLLER_POISON_TEST" / "poisoned"
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    monkeypatch.setenv("IMG2ROLLER_POISON_TEST_CONTROL", "1")
+
+    real_run = runner.subprocess.run
+
+    def leaking_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("env") is not None and "PYTHONPATH" in os.environ:
+            kwargs["env"]["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(runner.subprocess, "run", leaking_run)
+    result = run_job(_make_job(tmp_path), script=script)
+    seen = _poison_seen(result.stdout)
+    assert "PYTHONPATH" in seen
+    assert "IMG2ROLLER_POISON_TEST_CONTROL" in seen
 
 
 def _argv_from_stdout(stdout: str) -> list[str]:

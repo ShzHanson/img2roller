@@ -1,0 +1,32 @@
+img2roller 便携运行环境 — 第三方组件与许可
+==========================================
+
+本目录是 img2roller 的便携运行环境，随安装包一起分发。它由下列组件组成，
+各组件的许可全文都保留在本目录里，此处仅作摘要与索引。
+
+1. Python %(python_version)s
+   版权所有：Python Software Foundation 及其贡献者
+   许可：PSF License Agreement
+   全文：python\LICENSE.txt
+
+2. numpy %(numpy_version)s
+   许可：BSD-3-Clause
+   全文：python\Lib\site-packages\numpy-%(numpy_version)s.dist-info\licenses\
+
+3. opencv-python-headless %(opencv_version)s
+   许可：Apache License 2.0
+   全文：python\Lib\site-packages\opencv_python_headless-%(opencv_version)s.dist-info\
+   （Apache-2.0 与第三方组件声明见该目录内的 LICENSE.txt / LICENSE-3RD-PARTY.txt）
+
+4. Pillow %(pillow_version)s
+   许可：HPND（Historical Permission Notice and Disclaimer）
+   全文：python\Lib\site-packages\pillow-%(pillow_version)s.dist-info\licenses\
+
+img2roller %(img2roller_version)s 本体
+   许可：MIT License
+   全文：app\LICENSE
+
+补充说明：
+- 本运行环境不包含 Blender。img2roller 只负责从图片计算滚轮的版面与 3D 数据，
+  最终生成 STL 仍需本机另行安装 Blender（Blender 采用 GPL-2.0 及以上许可，
+  因此保持独立安装，不与本目录捆绑）。

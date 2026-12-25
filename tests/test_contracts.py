@@ -8,13 +8,16 @@ geometry must stay buildable.  These tests pin down what ``validate()`` and
 from __future__ import annotations
 
 import json
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from img2roller import contracts
 
-#: an absolute output path that never has to exist for validate() to pass
-ABS_STL = r"D:\img2roller_contract_fixtures\out.stl"
+#: an absolute output path that never has to exist for validate() to pass;
+#: built from the system temp dir so it is absolute on every platform
+ABS_STL = str(Path(tempfile.gettempdir()).resolve() / "img2roller_contract_fixtures" / "out.stl")
 
 
 def job(**overrides) -> contracts.JobSpec:
@@ -31,6 +34,11 @@ def job(**overrides) -> contracts.JobSpec:
     )
     fields.update(overrides)
     return contracts.JobSpec(**fields)
+
+
+def test_abs_stl_fixture_is_absolute() -> None:
+    """ABS_STL must stay absolute on every platform (validate() requires it)."""
+    assert Path(ABS_STL).is_absolute()
 
 
 # ------------------------------------------------------------------- defaults

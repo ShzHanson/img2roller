@@ -8,3 +8,6 @@ ref/
 # release archives built from this folder
 dist/
 *.egg-info/
+# local handover notes (machine-specific paths and workflow); never publish
+/HANDOVER.md
+installer/out/

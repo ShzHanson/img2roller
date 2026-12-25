@@ -69,15 +69,23 @@ popd
 
 rem ---- [3/4] verify Python dependencies ------------------------------------
 echo [3/4] Verifying Python dependencies ...
-".venv\Scripts\python.exe" -c "import numpy, cv2, PIL; print('deps ok')"
+"%~dp0.venv\Scripts\python.exe" -c "import numpy, cv2, PIL; print('deps ok')"
 if errorlevel 1 (
     echo ERROR: numpy / OpenCV / Pillow did not import correctly.
     exit /b 1
 )
 
+rem ---- optional: tkinter for the graphical window (warning only, not fatal) -------
+"%~dp0.venv\Scripts\python.exe" -c "import tkinter" >nul 2>nul
+if errorlevel 1 (
+    echo WARNING: this Python ships without tkinter, so the graphical window will
+    echo          not start. Reinstall Python 3.11 or newer from python.org ^(tcl/tk is
+    echo          ticked by default in its installer^). The command line and the
+    echo          drag-and-drop launcher are not affected.
+)
 rem ---- [4/4] verify Blender (warning only, not fatal) ----------------------
 echo [4/4] Looking for blender.exe ...
-".venv\Scripts\python.exe" -c "import img2roller.runner as r; print(r.find_blender())"
+"%~dp0.venv\Scripts\python.exe" -c "import img2roller.runner as r; print(r.find_blender())"
 if errorlevel 1 (
     echo WARNING: blender.exe was not found automatically. STL modeling will
     echo          not work until you install Blender ^(any recent version,

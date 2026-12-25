@@ -1,6 +1,8 @@
 # Windows launcher scripts must keep CRLF: cmd.exe mis-handles goto labels in LF-only .bat files
 *.bat text eol=crlf
+*.cmd text eol=crlf
 *.stl binary
 *.webp binary
 *.png binary
 *.blend binary
+*.ico binary

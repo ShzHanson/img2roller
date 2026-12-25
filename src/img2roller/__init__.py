@@ -5,4 +5,4 @@ Importing this package must stay cheap and dependency-free: the Blender job
 OpenCV or Pillow, and only ``contracts`` may be imported from there.
 """
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"

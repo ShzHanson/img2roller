@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "img2roller"
-version = "0.1.1"
+version = "0.2.0"
 description = "Turn a picture into a 3D-printable roller stamp (STL) with Blender"
 license = "MIT"
 requires-python = ">=3.11"
@@ -19,6 +19,9 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 img2roller = "img2roller.cli:main"
+
+[project.gui-scripts]
+img2roller-gui = "img2roller.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

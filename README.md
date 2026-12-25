@@ -1,6 +1,6 @@
 # img2roller —— 图片一键转 3D 打印滚章滚筒
 
-给一张图片，自动生成一个能把它「印」出来的 3D 打印滚筒印章（STL），输出目录里同时附上配套的滚筒把和销钉 STL。建模由 Blender 在后台完成，你不需要打开 Blender，只需要一张图。
+给一张图片，自动生成一个能把它「印」出来的 3D 打印滚筒印章（STL），输出目录里同时附上配套的滚筒把和销钉 STL。建模由 Blender 在后台完成，你不需要打开 Blender，只需要一张图。v0.2.0 起提供图形界面和 Windows 安装包（内置 Python 运行环境，不需要另装 Python；Blender 需要另装）。
 
 ## 效果一览
 
@@ -12,11 +12,19 @@
 | 图案特写（凸起部分按油墨色显示） | 印在纸上一圈的效果 |
 | <img src="docs/roller_closeup.png" width="320" alt="滚筒图案特写"> | <img src="docs/print_preview.png" width="380" alt="印出的效果"> |
 
-## 三步上手
+## 三步上手（安装包，推荐）
+
+1. 安装 [Blender](https://www.blender.org/download/)（免费）。生成 STL 时 img2roller 会在后台调用它；只在窗口里看预览可以不装（本项目在 Blender 5.3.1 上开发和测试，其他版本未测试）。
+2. 到 GitHub 仓库的 [Releases](https://github.com/ShzHanson/img2roller/releases) 页下载 `img2roller-Setup-x.y.z.exe`，双击安装。安装包内置 Python 运行环境，不需要另装 Python，也不需要管理员权限；默认装到 `%LOCALAPPDATA%\Programs\img2roller`，可以改。安装向导首页和完成页都会提醒「需要另装 Blender」。安装包没有做数字签名，首次运行如果出现「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
+3. 开始菜单 → img2roller → 「img2roller 图形界面」，在窗口里选图、调参数生成；或把图片拖到「img2roller 拖拽生成（把图片拖到这里）」上直接生成，结果在安装目录的 `out\<图片名>\` 里。把里面的 STL 拿去切片打印即可。
+
+卸载：开始菜单 → img2roller → 「卸载 img2roller」，或 Windows 设置 → 应用。卸载会保留安装目录 `out\` 里的生成结果。
+
+## 从源码运行（开发者）
 
 1. 安装 **Python 3.11+** 和 **Blender**（本项目在 Blender 5.3.1 上开发和测试，其他版本未测试）。
 2. 双击 `setup_env.bat`，等待它装好依赖（需联网）。
-3. 把一张或多张图片（PNG / JPG / WebP 等）拖到 `生成滚轮.bat` 上。结果在项目目录的 `out\<图片名>\` 里，把里面的 STL 拿去切片打印即可。
+3. 两种用法任选（详见下面的「用法」）：双击 `图形界面.bat`，在窗口里选图、调参数再生成；或把一张或多张图片（PNG / JPG / WebP 等）拖到 `生成滚轮.bat` 上直接生成。拖拽的结果在项目目录的 `out\<图片名>\` 里，图形界面默认输出到图片旁的 `<图片名>_roller\`（可自行更改），把里面的 STL 拿去切片打印即可。
 
 ## 它是怎么工作的
 
@@ -32,7 +40,7 @@
 - **分辨率够用就好**：印刷需要的信息量有限，分辨率过高的图片会被自动缩小（内部画布最多 400 万像素，约 0.05 mm 一个像素，远细于 0.4 mm 的喷嘴能印出的细节），既不影响印刷效果，又避免内存占用和 STL 体积失控。超过 5000 万像素的图片会被拒绝并提示先缩小。
 - **重复生成不会留尾巴**：往同一个输出目录再次生成时，会先清掉上一次本工具生成的文件，不会出现新旧结果混在一起的情况。
 
-## 安装
+## 从源码安装的细节
 
 1. 安装 [Python](https://www.python.org/downloads/) 3.11 或更新版本（安装时勾选 "Add python.exe to PATH"）。
 2. 安装 [Blender](https://www.blender.org/download/)（本项目在 5.3.1 上开发和测试，其他版本未测试）。装在默认位置即可，程序会自动找到；如果找不到，可以用命令行参数 `--blender` 或环境变量 `IMG2ROLLER_BLENDER` 指定 blender.exe 的完整路径。
@@ -40,17 +48,39 @@
    - 在项目目录创建 `.venv` 虚拟环境（已存在就直接复用，可以重复运行）；
    - 安装 numpy / OpenCV / Pillow 以及本项目（开发模式）；
    - 检查虚拟环境里的 Python 是否在 3.11 以上；
-   - 检查能否自动找到 Blender——找不到只是提醒，不算失败。
+   - 检查能否自动找到 Blender——找不到只是提醒，不算失败；
+   - 顺带检查 Python 是否带 tkinter（图形窗口需要）——没有也只是提醒，不算失败。
 
    `setup_env.bat` 默认通过清华大学的 PyPI 镜像（`pypi.tuna.tsinghua.edu.cn`）安装依赖，国内速度快。海外用户或想用官方源，先设置环境变量 `PIP_INDEX_URL`（例如 `https://pypi.org/simple`）再运行。
 
 ## 用法
 
-### A. 拖拽（推荐）
+### A. 图形界面（推荐）
+
+安装包用户：开始菜单 → img2roller → 「img2roller 图形界面」（把图片拖到「img2roller 拖拽生成（把图片拖到这里）」上则直接生成）。源码运行：双击项目目录里的 `图形界面.bat`，稍等片刻会弹出一个约 1200×860 的窗口（可放大，最小 960×680）。把一张图片直接拖到 `图形界面.bat` 上（或用命令行 `.venv\Scripts\pythonw.exe -m img2roller.gui 图片路径` 启动，不带控制台黑窗口），窗口会直接带着这张图打开；不带图片路径时，启动后在窗口里「选择图片…」即可。
+
+<img src="docs/gui_window.png" width="720" alt="图形界面">
+
+窗口分四块：
+
+- **顶栏（三行）**：图片行（「选择图片…」，右侧显示图片的像素尺寸）、输出目录行，第三行是一整行小字，同时显示「输出目录留空 = …」和 Blender 状态（「Blender：已找到」或「Blender：未找到（只能预览，无法生成 STL）」）。输出目录留空 = 图片旁的 `<图片名>_roller`，与命令行默认一致。
+- **左侧参数**（可滚动，鼠标停在表单任意位置都能用滚轮滚动），从上到下四组——「滚筒」放在最上面，是为了不滚动就能看到半径 / 长度两个滑块：
+  - **滚筒**：半径、长度两个滑块，旁边可直接输入精确值。滑块范围半径 10–100 mm、长度 20–200 mm，手输可以更大（命令行上限 2000 mm）；半径必须大于 9 mm、长度必须大于 16 mm，否则运行时报「滚筒尺寸不合法」。还有凸起高和「放不下时自动加大滚筒」。这一组常驻一条提示：与参考滚筒（半径 24.485 mm、长 78 mm）不同时，两端环槽尺寸随半径平移，配套把手能否装上未经验证。
+  - **印出尺寸**：适配 / 固定宽度 / 固定高度三选一，加绕圈份数（1–1000）和轴向边距。
+  - **上墨方式**：`dark` / `not-bg` / `color` / `outline` 四选一（下拉框），按所选方式启用阈值、背景色、上墨颜色输入；另有颜色容差、阈值前模糊、反相。
+  - **清理与运行**：加粗 / 变细 / 最细线宽 / 碎点面积，姿态（upright / flat），是否保存 .blend、是否渲染预览图，blender.exe 路径和油墨颜色。
+- **右侧标签页**：「印在纸上」是纸面效果预览，看它的标签标题就知道预览状态——带 `*` 表示正在按新参数重算；带 `⚠` 表示当前参数无法预览（右侧有红字提示，画面仍是上一次成功的结果，状态栏给出命令行的中文报错，比如「图片太宽」）。「滚筒尺寸」是按比例的侧视图，页内三行说明文字：第一行「半径 · 长 · 直径（含凸起）」，第二行「可印带 / 图案高」，底部「总长 · 轴孔」。生成成功后还会多出「渲染 1/2/3」三个滚筒渲染角度和「报告」（report.txt 内容）。标签页下方的读数依次是印出尺寸、滚筒参数（一圈周长、可印带）、表面画布与预计三角面数，以及警告。
+- **底部**：「生成 STL（调用 Blender）」按钮、状态栏和日志；进度条只在生成期间出现。
+
+预览是实时的：改任何参数都会自动重算右侧预览。它不调用 Blender（等价于命令行加 `--mask-only`，在临时目录里算完即删），所以拖滑块时约 0.5–1 秒就能刷新。点「生成 STL（调用 Blender）」才真正调用 Blender 建模，可能需要一两分钟，期间整个表单变灰、按钮禁用，完成后自动跳到渲染页（没有渲染图时跳到「报告」）。窗口用的就是同一条命令行（`img2roller.cli.main`），所以结果与命令行完全相同；往同一个输出目录再次生成，也会像命令行一样先清掉上一次的结果。
+
+安装包版本的安装目录（默认 `%LOCALAPPDATA%\Programs\img2roller`）布局：`python\`（内置 Python 运行环境）、`app\`（程序源码、assets、示例图、docs、README）、`图形界面.vbs`（免控制台启动窗口，也可把图片拖到它上面）、`生成滚轮.cmd`（拖拽直接生成，结果在 `out\<图片名>\`）、`img2roller.cmd`（命令行入口，参数和源码版本完全一样）、`卸载 img2roller.cmd`。
+
+### B. 拖拽
 
 把**一张或多张**图片拖到 `生成滚轮.bat` 图标上。每张图片会在项目的 `out\<图片名>\` 里生成一套完整输出，窗口里能看到每个文件成功还是失败，结束后按任意键关闭。
 
-### B. 命令行
+### C. 命令行
 
 在项目目录打开命令行窗口运行（建议先执行 `chcp 65001`，避免中文路径乱码）：
 
@@ -169,6 +199,11 @@
 
 | 现象 | 试试 |
 |---|---|
+| 双击 `图形界面.bat` 没有反应 / 没有窗口 | 多半是这个 Python 没带 tkinter：重新运行 `setup_env.bat`，看输出里有没有 tkinter 的 WARNING；或用 [python.org](https://www.python.org/downloads/) 官方安装包重装 Python 3.11+（tcl/tk 默认勾选），再跑一次 `setup_env.bat` |
+| 窗口里提示界面出错 | 错误详情写在系统临时目录的 `img2roller_gui_error.log` 里，连同输出目录的 `report.txt` 一起反馈 |
+| 安装包双击后提示「已保护你的电脑」/ 没有签名 | 安装包未做代码签名：点「更多信息 → 仍要运行」继续安装 |
+| 安装包装好了，点生成时提示找不到 Blender | 先安装 Blender（[blender.org](https://www.blender.org/download/)，免费），装完重开窗口；装在非默认位置时，在窗口「清理与运行」组的「blender.exe 路径」里填 blender.exe 的完整路径 |
+| 命令行怎么用（安装包版本） | 在安装目录里打开命令行运行 `img2roller.cmd 图片路径 [选项]`，参数和源码版本完全一样 |
 | 细线印不出来 / 易断 | `--min-line-mm 0.4`（把细于 0.4 mm 的线条加粗到 0.4 mm，太细的线印不住；去掉小碎点的是 `--min-island-mm2`） |
 | 碎点太多 | `--min-island-mm2 0.25`（去掉太小的孤岛） |
 | 提示有部件没建出来 / 图案缺块 | 改用默认的 `--relief-mode raster`（`vector` 方式建不出轮廓自相接触的部件） |
@@ -195,10 +230,19 @@ src/img2roller/
   blender_job.py 在 Blender 内执行的建模脚本
   runner.py      查找并调用 Blender
   cli.py         命令行入口（含 --relief-mode 开关）
+  gui/           图形界面（Tk 窗口，0.2.0起新增；一切逻辑仍走命令行入口）
+    app.py       窗口本体：左侧参数表单、右侧预览与读数
+    params.py    窗口参数 → 命令行 argv（与 CLI 完全等价）
+    jobs.py      后台线程执行 cli.main，读取 report.json
+    schematic.py 滚筒侧视图几何（按比例标注尺寸）
+    __main__.py  python -m img2roller.gui 入口
 assets/          配套滚筒把和销钉 STL
 examples/        示例图 geometric_shapes.png：纯几何图形，由 tools/make_example_image.py 生成（无第三方素材）
 docs/             README 里的预览图（用示例图实际生成的结果的缩小版）
-tests/           测试（含调用 Blender 的端到端用例，需要本机装有 Blender）
+tests/           测试（含调用 Blender 的端到端用例，需要本机装有 Blender；test_gui_*.py 为图形界面测试）
+installer/       Windows 安装包的构建：build_runtime.py（组装内置运行环境）、Installer.cs（安装向导）、
+                 build.py（编译安装器并拼装负载）、verify_setup.py（校验成品）、files/（安装版启动器）
+res/             程序图标 img2roller.ico（由 installer/make_icon.py 生成）
 tools/           测量与验收脚本：measure_parts.py（量参考件）、verify_roller.py（展开生成的 STL，
                  核对封闭性、有向体积、与表面画布的 IoU）、make_example_image.py（生成示例图）等
 ```
@@ -208,6 +252,8 @@ tools/           测量与验收脚本：measure_parts.py（量参考件）、ve
 ```
 .\.venv\Scripts\python.exe -X utf8 -m pytest tests
 ```
+
+构建安装包：`python installer/build_runtime.py` 然后 `python installer/build.py`，产物在 `dist/`。
 
 ## 许可证
 
