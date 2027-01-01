@@ -69,6 +69,8 @@ class GuiParams:
     no_render: bool = False
     blender: str = ""                     # "" = find automatically
     ink_rgb: str = "29,56,110"
+    handle_fit: float = contracts.DEFAULT_RIB_HEIGHT  # crush rib height of the handle joint, mm
+    no_handles: bool = False              # True = build the roller only
 
     def to_argv(
         self, image: str | Path, out_dir: str | Path, *, mask_only: bool = False
@@ -125,11 +127,14 @@ class GuiParams:
         argv += ["--radius", repr(_finite("半径 radius", self.radius))]
         argv += ["--length", repr(_finite("滚筒长度 length", self.length))]
         argv += ["--relief", repr(_finite("凸起高度 relief_height", self.relief_height))]
+        argv += ["--handle-fit", repr(_finite("握把配合 handle_fit", self.handle_fit))]
         argv += ["--orientation", self.orientation]
         if self.no_blend:
             argv.append("--no-blend")
         if self.no_render:
             argv.append("--no-render")
+        if self.no_handles:
+            argv.append("--no-handles")
         if mask_only:
             argv.append("--mask-only")
         if self.blender.strip():

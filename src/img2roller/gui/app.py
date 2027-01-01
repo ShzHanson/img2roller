@@ -26,6 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps, ImageTk
 
@@ -40,10 +41,11 @@ _MODE_HINTS = {
     "outline": "只印轮廓线（线稿）",
 }
 
-#: reference roller the bundled handles were designed for, shown as a hint
-_REFERENCE_HINT = (
+#: the reference roller the default sizes come from, shown as a hint under
+#: the roller controls
+_ROLLER_HINT = (
     "参考滚筒：半径 24.485 mm、长 78 mm。半径决定一圈周长，长度决定可印带宽度。"
-    "与参考值不同时，两端环槽尺寸随半径平移，配套把手能否装上未经验证。"
+    "与参考值不同时，两端环槽尺寸随半径平移；配套的两个滚筒把按本次尺寸自动生成。"
 )
 
 #: notebook tab title of the paper preview plus its transient suffixes
@@ -53,6 +55,19 @@ _PREVIEW_FAILED_SUFFIX = " ⚠"
 
 #: warning line prepended when the parameters cannot produce a preview
 _PREVIEW_FAILED_WARNING = "⚠ 当前参数无法生成预览，下面显示的仍是上一次成功的结果。"
+
+#: notebook tab title of the assembled preview (roller + handles + pins)
+_ASSEMBLED_TAB = "装配预览"
+
+#: file name of the assembled preview in the output directory (mirrors cli.py)
+_ASSEMBLED_PREVIEW = "preview_assembled.png"
+
+#: fill / outline of the two handle outlines on the roller canvas: the male
+#: half (带榫) in yellow, the female half (带槽) in blue, like the README picture
+_HANDLE_STYLE = {
+    "handle_male": ("male", "#fbd38d", "#b7791f"),
+    "handle_female": ("female", "#90cdf4", "#2b6cb0"),
+}
 
 #: smallest usable window client size (mirrors build_root's minsize); the
 #: system itself can shrink a window below minsize (lock screen, taskbar)
@@ -209,11 +224,17 @@ def draw_roller(
     print_height: float | None,
     width: float | None = None,
     height: float | None = None,
+    handles: bool = True,
 ) -> dict:
     """Draw a proportional roller side view; return the item ids per primitive.
 
     width / height default to the canvas size; below 80x60 (not shown yet)
-    the canvas is cleared and an empty dict is returned.
+    the canvas is cleared and an empty dict is returned.  With ``handles``
+    (the default) the outline of the two handle halves that are built for
+    this very roller is drawn above it -- the male half (带榫) on ``+x``, the
+    female half (带槽) on ``-x``, ids ``handle_male`` / ``handle_female`` --
+    and their points take part in the fit; the bottom caption then says so.
+    ``handles=False`` draws exactly the bare roller as before.
     """
     if width is None:
         width = canvas.winfo_width()
@@ -223,8 +244,11 @@ def draw_roller(
     if width < 80 or height < 60:
         return {}
     g = schematic.side_view(radius, length, relief_height, print_height)
-    xs = [x for x, _y in g["outline"]]
-    ys = [y for _x, y in g["outline"]]
+    outlines = [g["outline"]]
+    if handles:
+        outlines += [g["handles"]["male"], g["handles"]["female"]]
+    xs = [x for poly in outlines for x, _y in poly]
+    ys = [y for poly in outlines for _x, y in poly]
     room = height - 90  # caption space: 54 px above, 36 px below
     view = schematic.fit_view(min(xs), max(xs), min(ys), max(ys), width, room, 24)
     view = dataclasses.replace(view, cy=view.cy + 54)
@@ -234,6 +258,14 @@ def draw_roller(
         return canvas.create_rectangle(*p0, *p1, **kw)
 
     ids: dict = {}
+    if handles:  # drawn before the roller outline (they never overlap: 2 mm gap)
+        for key, (side, fill, outline) in _HANDLE_STYLE.items():
+            ids[key] = canvas.create_polygon(
+                [c for x, y in g["handles"][side] for c in view.pt(x, y)],
+                fill=fill,
+                outline=outline,
+                width=2,
+            )
     ids["outline"] = canvas.create_polygon(
         [c for x, y in g["outline"] for c in view.pt(x, y)],
         fill="#dde3ec",
@@ -264,11 +296,11 @@ def draw_roller(
     if g["print"] is not None:
         caption_line2 += f"，图案高 {fmt_mm(print_height)} mm"
     ids["caption_line2"] = canvas.create_text(view.cx, 36, text=caption_line2, fill="#1d4e89")
+    caption_bottom = f"总长 {fmt_mm(g['length'])} mm · 轴孔 Ø{2 * g['bore'][2]:g} mm · 侧视图按比例"
+    if handles:
+        caption_bottom += " · 握把按本次尺寸配套"
     ids["caption_bottom"] = canvas.create_text(
-        view.cx,
-        height - 16,
-        text=f"总长 {fmt_mm(g['length'])} mm · 轴孔 Ø{2 * g['bore'][2]:g} mm · 侧视图按比例",
-        fill="#2d3748",
+        view.cx, height - 16, text=caption_bottom, fill="#2d3748"
     )
     return ids
 
@@ -623,7 +655,7 @@ class App(ttk.Frame):
             self._trace(var)
 
     def _build_roller_section(self, form: ttk.Frame) -> None:
-        """③ 滚筒: the two free-size sliders, relief height, auto-body."""
+        """③ 滚筒: the two free-size sliders, relief height, handle fit, auto-body."""
         sec = self._section(form, "滚筒")
         sec.columnconfigure(0, weight=1)
         defaults = gui_params.GuiParams()
@@ -641,14 +673,25 @@ class App(ttk.Frame):
         ttk.Label(sec, text="凸起高 mm").grid(row=2, column=0, sticky="w", pady=2)
         self._relief_entry.grid(row=2, column=1, sticky="e", pady=2)
 
+        self.handle_fit_var = tk.StringVar(value="")
+        self._handle_fit_entry = ttk.Entry(sec, textvariable=self.handle_fit_var, width=10)
+        ttk.Label(sec, text="握把配合 mm（留空 = 0.25）").grid(row=3, column=0, sticky="w", pady=2)
+        self._handle_fit_entry.grid(row=3, column=1, sticky="e", pady=2)
+
+        self.no_handles_var = tk.BooleanVar(value=False)
+        no_handles_check = ttk.Checkbutton(
+            sec, text="不生成配套握把", variable=self.no_handles_var
+        )
+        no_handles_check.grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+
         self.auto_body_var = tk.BooleanVar(value=False)
         auto_check = ttk.Checkbutton(
             sec, text="放不下时自动加大滚筒", variable=self.auto_body_var
         )
-        auto_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+        auto_check.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
         tk.Label(
-            sec, text=_REFERENCE_HINT, fg="#4a5568", wraplength=340, justify="left"
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            sec, text=_ROLLER_HINT, fg="#4a5568", wraplength=340, justify="left"
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         self._form_inputs.extend((
             self.radius_control.scale,
@@ -656,9 +699,11 @@ class App(ttk.Frame):
             self.length_control.scale,
             self.length_control.entry,
             self._relief_entry,
+            self._handle_fit_entry,
+            no_handles_check,
             auto_check,
         ))
-        for var in (self.relief_var, self.auto_body_var):
+        for var in (self.relief_var, self.handle_fit_var, self.no_handles_var, self.auto_body_var):
             self._trace(var)
 
     def _build_cleanup_section(self, form: ttk.Frame) -> None:
@@ -781,6 +826,7 @@ class App(ttk.Frame):
             body["length"],
             body["relief_height"],
             lay.get("print_height_mm"),
+            handles=not self.no_handles_var.get(),
         )
 
     # -------------------------------------------------- window size guard
@@ -868,6 +914,11 @@ class App(ttk.Frame):
         p.margin_mm = defaults.margin_mm if margin is None else margin
         relief = _number("凸起高", self.relief_var.get(), errors, fallback=defaults.relief_height)
         p.relief_height = defaults.relief_height if relief is None else relief
+        handle_fit = _number(
+            "握把配合", self.handle_fit_var.get(), errors, fallback=defaults.handle_fit
+        )
+        p.handle_fit = defaults.handle_fit if handle_fit is None else handle_fit
+        p.no_handles = self.no_handles_var.get()
         p.auto_body = self.auto_body_var.get()
         radius = self.radius_control.get()
         if radius is None:
@@ -907,6 +958,8 @@ class App(ttk.Frame):
         self.repeat_var.set(str(int(p.repeat)))
         self.margin_var.set(repr(float(p.margin_mm)))
         self.relief_var.set(repr(float(p.relief_height)))
+        self.handle_fit_var.set(repr(float(p.handle_fit)))
+        self.no_handles_var.set(bool(p.no_handles))
         self.auto_body_var.set(bool(p.auto_body))
         self.radius_control.set_value(p.radius)
         self.length_control.set_value(p.length)
@@ -1237,9 +1290,31 @@ class App(ttk.Frame):
                 self._notebook.add(label, text=f"渲染 {i}")
                 self._result_tabs[f"渲染 {i}"] = label
             label.set_image(path)
+        # roller + the two handles + pins, written by a full run with handles
+        # and rendering on; the page goes after the three renders and ahead of
+        # the report even when that already exists from an earlier run
+        assembled = out / _ASSEMBLED_PREVIEW
+        if assembled.is_file():
+            label = self._result_tabs.get(_ASSEMBLED_TAB)
+            if label is None:
+                label = ImageLabel(self._notebook, placeholder="（这一页没有图）")
+                report_tab = self._result_tabs.get("报告")
+                index = "end" if report_tab is None else self._notebook.index(report_tab)
+                self._notebook.insert(index, label, text=_ASSEMBLED_TAB)
+                self._result_tabs[_ASSEMBLED_TAB] = label
+            label.set_image(assembled)
         if "报告" not in self._result_tabs:
             holder = ttk.Frame(self._notebook)
-            text = tk.Text(holder, wrap="word", state="disabled")  # default font: no wraps at 19.1%
+            # the Text default TkFixedFont (Courier New) has no CJK glyphs; with
+            # the system's fallback font Tk paints some lines one row off
+            # (overlapping lines since v0.2.0), so the report uses the window's
+            # own UI font
+            text = tk.Text(
+                holder,
+                wrap="word",
+                state="disabled",
+                font=tkfont.nametofont("TkDefaultFont"),
+            )
             scroll = ttk.Scrollbar(holder, orient="vertical", command=text.yview)
             text.configure(yscrollcommand=scroll.set)
             text.pack(side="left", fill="both", expand=True)

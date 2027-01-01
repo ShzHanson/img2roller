@@ -3,7 +3,9 @@
 Turns the lathe profile of a :class:`img2roller.contracts.BodySpec` roller into
 millimetre coordinates for a side view (axis horizontal) and maps millimetres
 to canvas pixels with one uniform scale.  The window code (tkinter) only draws
-the coordinates returned here; this module never imports tkinter.
+the coordinates returned here; this module never imports tkinter.  The two
+handle halves that are built to fit this roller come from
+:mod:`img2roller.handles` (pure geometry as well).
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from img2roller import contracts
+from img2roller import contracts, handles
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,13 @@ def side_view(
                   (centred on 0, ``print_height_mm`` tall) when
                   ``print_height_mm`` is a positive finite number
       bore        ``(x0, x1, r)``: the through bore, ``r = bore_radius``
+      handles     ``{"male": [(x, y), ...], "female": [(x, y), ...]}``: the
+                  grip block + riser outline of the two handle halves that
+                  are built for this roller (``handles.footprint``), six
+                  points each in the same coordinate system: the male half
+                  on ``x >= 0`` (带榫), the female half mirrored on
+                  ``x <= 0`` (带槽); both sit ``handles.RADIAL_CLEARANCE``
+                  above the ink surface
       length, diameter (``2 * top_radius``), ``band_length``
     """
     body = contracts.BodySpec.with_radius(radius, length)
@@ -61,11 +70,16 @@ def side_view(
     outline = upper[::-1] + [(x, -y) for x, y in upper]
     top = body.top_radius
     band_half = body.band_length / 2.0
+    dims = handles.dimensions(body)
     view: dict = {
         "outline": outline,
         "band": (-band_half, band_half, top),
         "print": None,
         "bore": (-half, half, body.bore_radius),
+        "handles": {
+            handles.MALE: list(handles.footprint(handles.MALE, dims)),
+            handles.FEMALE: list(handles.footprint(handles.FEMALE, dims)),
+        },
         "length": body.length,
         "diameter": 2.0 * top,
         "band_length": body.band_length,

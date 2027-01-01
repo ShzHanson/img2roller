@@ -134,3 +134,27 @@ def test_gui_terms_rewrites_cli_option_names() -> None:
     ]
     for source, expected in cases:
         assert gui_terms(source) == expected
+
+
+def test_gui_terms_names_the_handle_controls(tmp_path: Path) -> None:
+    """--handle-fit / --no-handles read as the window's two handle controls."""
+    # the real CLI message for an out-of-range handle fit, through the real pipeline
+    png = _make_png(tmp_path)
+    out = tmp_path / "out"
+    outcome = run_cli([str(png), "--handle-fit", "0.7", "-o", str(out)], out)
+    assert outcome.exit_code == 2
+    raw = outcome.main_error()
+    assert raw == "--handle-fit 应在 0 到 0.6 之间，得到 0.7"
+    shown = gui_terms(raw)
+    assert "握把配合" in shown and "--handle-fit" not in shown
+    assert gui_terms("--handle-fit 必须在 0 到 0.6 之间") == "“握把配合”必须在 0 到 0.6 之间"
+    # the "Blender failed after the STL" hint: a flag one ticks, not an option to add
+    assert gui_terms("或加 --no-handles 只生成滚筒") == "或勾选“不生成配套握把”只生成滚筒"
+    assert gui_terms(
+        "STL 文件已经写出，失败发生在其后的步骤（例如预览渲染或握把生成）；"
+        "加 --no-render 跳过预览，或加 --no-handles 只生成滚筒。"
+    ) == (
+        "STL 文件已经写出，失败发生在其后的步骤（例如预览渲染或握把生成）；"
+        "加 --no-render 跳过预览，或勾选“不生成配套握把”只生成滚筒。"
+    )
+    assert gui_terms("握把：未生成（--no-handles）") == "握把：未生成（“不生成配套握把”）"

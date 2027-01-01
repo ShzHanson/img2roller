@@ -16,6 +16,7 @@ import pytest
 from PIL import Image
 
 from img2roller import cli, layout
+from img2roller.gui.jobs import gui_terms
 from img2roller.gui.params import (
     LENGTH_SLIDER,
     RADIUS_SLIDER,
@@ -195,3 +196,47 @@ def test_slider_ranges() -> None:
     assert LENGTH_SLIDER == (20.0, 200.0, 1.0)
     assert RADIUS_SLIDER[0] <= GuiParams().radius <= RADIUS_SLIDER[1]
     assert LENGTH_SLIDER[0] <= GuiParams().length <= LENGTH_SLIDER[1]
+
+
+# ---------------------------------------------------- handles (v0.3.0)
+
+
+def test_handle_fit_and_no_handles_in_argv() -> None:
+    """--handle-fit follows --relief with the default 0.25; --no-handles only when asked."""
+    argv = GuiParams().to_argv("x.png", "out")
+    i = argv.index("--handle-fit")
+    assert argv[i + 1] == "0.25"
+    assert argv[i - 2 : i] == ["--relief", "0.42"]  # right after the relief height
+    assert "--no-handles" not in argv
+    args = cli.build_parser().parse_args(argv)
+    assert args.handle_fit == 0.25 and args.no_handles is False
+
+    argv = replace(GuiParams(), handle_fit=0.4, no_handles=True, no_render=True).to_argv(
+        "x.png", "out"
+    )
+    assert argv[argv.index("--handle-fit") + 1] == "0.4"
+    j = argv.index("--no-handles")
+    assert argv[j - 1] == "--no-render"  # the boolean switches, right after --no-render
+    assert argv[j + 1] == "--ink-rgb"  # and before the trailing fixed options
+    args = cli.build_parser().parse_args(argv)
+    assert args.handle_fit == 0.4 and args.no_handles is True
+
+
+def test_handle_fit_range_is_the_cli_one() -> None:
+    """validate() reuses the CLI range 0..0.6; the window spells the option 握把配合.
+
+    validate() returns the CLI's own message verbatim (it is the CLI option
+    name that goes through jobs.gui_terms when the window shows it); only the
+    structural checks name the Chinese field themselves.
+    """
+    assert replace(GuiParams(), handle_fit=0.0).validate() == []
+    assert replace(GuiParams(), handle_fit=0.6).validate() == []
+    problems = replace(GuiParams(), handle_fit=0.7).validate()
+    assert problems == ["--handle-fit 应在 0 到 0.6 之间，得到 0.7"]
+    assert "--handle-fit" in problems[0] and "握把配合" not in problems[0]
+    shown = gui_terms(problems[0])  # what the status bar shows
+    assert "握把配合" in shown and "--handle-fit" not in shown
+    assert replace(GuiParams(), handle_fit=-0.1).validate()
+    assert replace(GuiParams(), handle_fit=float("inf")).validate() == [
+        "握把配合 handle_fit 必须是有限数，得到 inf"
+    ]

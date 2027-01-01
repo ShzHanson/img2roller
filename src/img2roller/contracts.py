@@ -193,6 +193,28 @@ class ReliefSpec:
             raise ValueError("relief max_edge must be greater than 0.05 mm")
 
 
+#: crush rib height of the handle joint that fits most printers (mm)
+DEFAULT_RIB_HEIGHT = 0.25
+#: largest crush rib height the joint accepts (mm)
+RIB_HEIGHT_MAX = 0.6
+
+
+@dataclass
+class HandleSpec:
+    """How the two matching handles are built (the geometry lives in ``img2roller.handles``).
+
+    ``rib_height`` is how far the crush ribs on the tenons stand proud of the
+    tenon flanks: 0 = the joint only locates, the halves slide freely; the
+    default makes them hold by friction.
+    """
+
+    rib_height: float = DEFAULT_RIB_HEIGHT
+
+    def validate(self) -> None:
+        if not (math.isfinite(self.rib_height) and 0 <= self.rib_height <= RIB_HEIGHT_MAX):
+            raise ValueError(f"handle rib_height must be between 0 and {RIB_HEIGHT_MAX}, got {self.rib_height!r}")
+
+
 @dataclass
 class Component:
     """One raised island: its outline plus the holes inside it (sheet coordinates, mm)."""
@@ -204,18 +226,33 @@ class Component:
 
 @dataclass
 class Outputs:
-    """Files the Blender job has to write.  ``previews`` gets one render per path."""
+    """Files the Blender job has to write.  ``previews`` gets one render per path.
+
+    ``handles`` (male first, then female) and ``assembled_preview`` are only
+    filled when the job builds the handles (``JobSpec.handle``); they stay
+    empty / ``None`` otherwise.
+    """
 
     stl: str
     blend: str | None = None
     previews: list[str] = field(default_factory=list)
     #: ``upright`` = axis +Z standing on an end face; ``flat`` = axis +Y lying on the bed
     orientation: str = "upright"
+    #: absolute paths of the two handle STL files, in the order male, female
+    handles: list[str] = field(default_factory=list)
+    #: absolute path of the assembled-preview PNG (roller + handles + pin)
+    assembled_preview: str | None = None
 
 
 @dataclass
 class JobSpec:
-    """Everything the Blender job needs, as plain data."""
+    """Everything the Blender job needs, as plain data.
+
+    ``handle`` turns on the two matching handles (``None`` = no handles); the
+    handle STL paths then go to ``outputs.handles`` and both must be set
+    together.  ``pin_stl`` is the reference pin, used only for the assembled
+    preview.
+    """
 
     name: str
     body: BodySpec
@@ -232,6 +269,10 @@ class JobSpec:
     #: sRGB ink colour (0-255 per channel) that tints the relief in the preview
     #: renders only; ``None`` renders the whole roller in one grey.
     ink_rgb: tuple[int, int, int] | None = None
+    #: how the two matching handles are built; ``None`` = the job builds no handles
+    handle: HandleSpec | None = None
+    #: absolute path of the reference pin STL, shown in the assembled preview only
+    pin_stl: str | None = None
 
     def validate(self) -> None:
         if not self.name:
@@ -244,6 +285,10 @@ class JobSpec:
             raise ValueError(f"ink_rgb must be three ints in 0..255 or None, got {self.ink_rgb!r}")
         self.body.validate()
         self.relief.validate()
+        if self.handle is not None:
+            self.handle.validate()
+        if bool(self.outputs.handles) != (self.handle is not None):
+            raise ValueError("outputs.handles and handle must be set together")
         if self.body.relief_height + self.relief.sink >= self.body.top_radius:
             # the shells span [radius - sink, radius + relief_height]: kept inside the barrel
             raise ValueError(
@@ -259,8 +304,13 @@ class JobSpec:
         if self.outputs.blend:
             paths.append(("outputs.blend", self.outputs.blend))
         paths.extend((f"outputs.previews[{i}]", p) for i, p in enumerate(self.outputs.previews))
+        paths.extend((f"outputs.handles[{i}]", p) for i, p in enumerate(self.outputs.handles))
+        if self.outputs.assembled_preview:
+            paths.append(("outputs.assembled_preview", self.outputs.assembled_preview))
         if self.relief_mesh:
             paths.append(("relief_mesh", self.relief_mesh))
+        if self.pin_stl:
+            paths.append(("pin_stl", self.pin_stl))
         for label, value in paths:
             if not Path(value).is_absolute():
                 raise ValueError(f"{label} must be an absolute path, got {value!r}")
@@ -302,6 +352,8 @@ class JobSpec:
             blend=str(out["blend"]) if out.get("blend") else None,
             previews=[str(p) for p in out.get("previews", [])],
             orientation=str(out.get("orientation", "upright")),
+            handles=[str(p) for p in out.get("handles", [])],
+            assembled_preview=str(out["assembled_preview"]) if out.get("assembled_preview") else None,
         )
         job = cls(
             name=str(data["name"]),
@@ -312,6 +364,8 @@ class JobSpec:
             outputs=outputs,
             relief_mesh=str(data["relief_mesh"]) if data.get("relief_mesh") else None,
             ink_rgb=tuple(int(v) for v in data["ink_rgb"]) if data.get("ink_rgb") else None,
+            handle=HandleSpec(**data["handle"]) if data.get("handle") else None,
+            pin_stl=str(data["pin_stl"]) if data.get("pin_stl") else None,
         )
         job.validate()
         return job

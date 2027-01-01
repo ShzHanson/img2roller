@@ -11,6 +11,22 @@ merges a pre-wrapped raster relief mesh (``JobSpec.relief_mesh``, .npy of shape
 (N, 3, 3)), and writes the requested outputs: binary STL, optional .blend,
 optional Workbench previews.
 
+Handles (``JobSpec.handle`` set): the two matching handle halves are derived
+from the roller's size (:mod:`img2roller.handles`, pure geometry) and built here
+with exact booleans -- every prism of ``handles.pieces`` is unioned onto or cut
+out of the first one (:func:`build_handle`).  The result must be one closed
+shell with positive volume, otherwise the job fails (:class:`HandleBuildError`).
+Each half is exported in its print pose (:func:`export_handle_print_pose`) to
+``Outputs.handles`` (male first, then female).  With ``Outputs.assembled_preview``
+an orthographic Workbench render of roller + handles + reference pin
+(:func:`render_assembled_preview`) is added; it is a nicety and never fails the
+job.  The handles are built after the three roller previews and never enter the
+.blend.
+
+Handle coordinates (assembly pose, "H"): roller axis along x through the
+origin, y up (away from the paper), z across the width; the male half sits at
+``x >= 0``.  :func:`assembly_matrix` maps H onto the roller's output pose.
+
 stdout protocol, one line each::
 
     [job] ...                      progress
@@ -25,6 +41,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import Sequence
 
 try:  # the Windows pipe encoding defaults to GBK; everything we print is UTF-8
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -37,9 +54,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bmesh  # noqa: E402
 import bpy  # noqa: E402
 import numpy as np  # noqa: E402
-from mathutils import Vector  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
 
-from img2roller import contracts  # noqa: E402
+from img2roller import contracts, handles  # noqa: E402
 
 
 def log(msg: str) -> None:
@@ -48,6 +65,18 @@ def log(msg: str) -> None:
 
 class ReliefNotClosed(RuntimeError):
     """The filled curve did not give a watertight shell (bad input polygon)."""
+
+
+class HandleBuildError(RuntimeError):
+    """The boolean build of a handle half did not give one closed shell."""
+
+
+#: object colours of the assembled preview (Workbench, colour_type OBJECT)
+HANDLE_RGBA = {
+    handles.MALE: (0.93, 0.62, 0.20, 1.0),
+    handles.FEMALE: (0.25, 0.62, 0.93, 1.0),
+}
+PIN_RGBA = (0.85, 0.15, 0.15, 1.0)
 
 
 # ------------------------------------------------------- raster relief mesh
@@ -267,6 +296,185 @@ def bm_bounds(bm: bmesh.types.BMesh) -> tuple[list[float], list[float]]:
     return lo, hi
 
 
+# ------------------------------------------------------------------- handles
+# Coordinates of the handles ("H", assembly pose): roller axis along x through
+# the origin, y up, z across the width (see img2roller.handles).
+
+
+def piece_object(piece: handles.Piece, name: str) -> bpy.types.Object:
+    """One prism of :func:`img2roller.handles.pieces` as a linked mesh object.
+
+    ``piece.axis`` is the extrusion axis and ``piece.poly`` the cross-section
+    perpendicular to it; the two coordinates of a polygon point are the other
+    two axes in their natural order ("z" -> (x, y), "x" -> (y, z), "y" -> (x,
+    z)).  Vertices = the polygon once on the ``lo`` and once on the ``hi``
+    plane; faces = the two end caps (n-gons) plus one quad per polygon edge,
+    with the normals recalculated to point outwards.
+    """
+    ax = "xyz".index(piece.axis)
+    others = [i for i in range(3) if i != ax]
+    n = len(piece.poly)
+    verts = []
+    for a in (piece.lo, piece.hi):
+        for p in piece.poly:
+            v = [0.0, 0.0, 0.0]
+            v[ax] = a
+            v[others[0]] = p[0]
+            v[others[1]] = p[1]
+            verts.append(tuple(v))
+    faces = [list(range(n))[::-1], list(range(n, 2 * n))]
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, j, n + j, n + i])
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.to_mesh(me)
+    bm.free()
+    return ob
+
+
+def boolean_apply(target: bpy.types.Object, tool: bpy.types.Object, operation: str) -> None:
+    """Apply one exact boolean (``"UNION"``, ``"DIFFERENCE"``, ...) to ``target`` in place.
+
+    Runs through a modifier plus a depsgraph evaluation, not bpy.ops: the
+    evaluated mesh replaces ``target``'s data and the ``tool`` object is removed.
+    """
+    mod = target.modifiers.new(name="bool", type="BOOLEAN")
+    mod.operation = operation
+    mod.object = tool
+    mod.solver = "EXACT"
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(target.evaluated_get(dg))
+    old = target.data
+    target.modifiers.remove(mod)
+    target.data = me
+    bpy.data.meshes.remove(old)
+    tool_mesh = tool.data
+    bpy.data.objects.remove(tool, do_unlink=True)
+    if tool_mesh.users == 0:  # the cutting prism is spent: no orphan mesh
+        bpy.data.meshes.remove(tool_mesh)
+
+
+def _count_shells(bm: bmesh.types.BMesh) -> int:
+    """Connected components of a bmesh (vertices joined by edges)."""
+    seen: set[bmesh.types.BMVert] = set()
+    shells = 0
+    for v in bm.verts:
+        if v in seen:
+            continue
+        shells += 1
+        seen.add(v)
+        stack = [v]
+        while stack:
+            cur = stack.pop()
+            for e in cur.link_edges:
+                other = e.other_vert(cur)
+                if other not in seen:
+                    seen.add(other)
+                    stack.append(other)
+    return shells
+
+
+def build_handle(side: str, dims: handles.Dimensions, spec: contracts.HandleSpec) -> bpy.types.Object:
+    """One handle half in the assembly pose, named ``handle_<side>``.
+
+    The first piece of :func:`img2roller.handles.pieces` becomes the object,
+    every following piece is unioned onto it ("add" -> UNION) or cut out ("sub"
+    -> DIFFERENCE).  The result must have exactly two faces on every edge, one
+    connected shell and a positive signed volume; otherwise the object is
+    removed again and :class:`HandleBuildError` is raised.
+    """
+    pieces = handles.pieces(side, dims, spec)
+    it = iter(pieces)
+    ob = piece_object(next(it), f"handle_{side}")
+    for k, piece in enumerate(it):
+        boolean_apply(
+            ob, piece_object(piece, f"handle_{side}_piece{k}"),
+            "UNION" if piece.op == "add" else "DIFFERENCE",
+        )
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    try:
+        n_bad = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+        n_shell = _count_shells(bm)
+        vol = bm.calc_volume(signed=True)
+    finally:
+        bm.free()
+    if n_bad or n_shell != 1 or not vol > 0:
+        bpy.data.objects.remove(ob, do_unlink=True)
+        raise HandleBuildError(
+            f"{side} handle is not one closed shell: "
+            f"{n_bad} bad edges, {n_shell} shells, volume {vol:.1f} mm3"
+        )
+    ob.name = f"handle_{side}"
+    ob.data.name = f"handle_{side}"
+    return ob
+
+
+def export_handle_print_pose(ob: bpy.types.Object, side: str, dims: handles.Dimensions, path: Path) -> dict:
+    """Write one built handle half as a binary STL lying on its side (print pose).
+
+    The object and its mesh are copied; every vertex of the copy is moved by
+    ``-handles.print_shift(side, dims)`` (vertex coordinates only, the object
+    stays untransformed), so the handle rests on the bed with the minimum
+    corner of its bounding box at the origin.  The copy is triangulated
+    (BEAUTY) before exporting: the n-gons the exact boolean leaves behind
+    (the eye's chord vertices) would otherwise be split by the exporter's
+    default triangulation, which makes paper-thin triangles on some rollers.
+    Only the copy is selected for the same ``wm.stl_export`` call the roller
+    uses; afterwards the copy is removed.  Returns ``{"side", "path",
+    "triangles", "volume_mm3", "bbox_mm"}`` (``bbox_mm`` = min / max corner in
+    print pose, 4 decimals).
+    """
+    path = Path(path)
+    sx, sy, sz = handles.print_shift(side, dims)
+    me = ob.data.copy()
+    for v in me.vertices:
+        v.co.x -= sx
+        v.co.y -= sy
+        v.co.z -= sz
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:], quad_method="BEAUTY", ngon_method="BEAUTY")
+    vol = bm.calc_volume(signed=True)  # the same before and after triangulating
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    copy = bpy.data.objects.new(f"handle_{side}_print", me)
+    bpy.context.scene.collection.objects.link(copy)
+    try:
+        for o in bpy.data.objects:
+            o.select_set(False)
+        copy.select_set(True)
+        bpy.context.view_layer.objects.active = copy
+        bpy.ops.wm.stl_export(
+            filepath=str(path), export_selected_objects=True, ascii_format=False
+        )
+        triangles = len(me.polygons)  # triangulated above: every face is a triangle
+        co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3).astype(np.float64)
+        lo, hi = co.min(axis=0), co.max(axis=0)
+    finally:
+        bpy.data.objects.remove(copy, do_unlink=True)
+        bpy.data.meshes.remove(me)
+    # "+ 0.0" turns a rounded negative zero (a vertex at -1e-9) into 0.0
+    corner = lambda cs: [round(float(c), 4) + 0.0 for c in cs]  # noqa: E731
+    return {
+        "side": side,
+        "path": str(path),
+        "triangles": int(triangles),
+        "volume_mm3": round(float(vol), 3),
+        "bbox_mm": [corner(lo), corner(hi)],
+    }
+
+
 # ------------------------------------------------------- blend and rendering
 
 
@@ -430,6 +638,33 @@ def render_frame(scene, path, width: int, height: int) -> dict:
     return frame_report(path, width, height)
 
 
+def _render_ladder(scene, path: Path, label: str, sizes: Sequence[tuple[int, int]] = _PREVIEW_SIZES) -> dict:
+    """Render one frame through the size ladder until :func:`frame_ok` accepts it.
+
+    Returns the entry ``{"path", "ok", "resolution", "attempts"}`` plus
+    ``reason`` when every size was rejected (the file is then removed).  Any
+    exception from a render counts as a rejected attempt; nothing is raised.
+    """
+    entry: dict = {"path": str(path), "ok": False, "resolution": None, "attempts": 0}
+    reason = "not attempted"
+    for width, height in sizes:
+        entry["attempts"] += 1
+        log(f"render {label} {width}x{height}")
+        try:
+            report = render_frame(scene, path, width, height)
+        except Exception as exc:  # a preview is a nicety; never fail the job for it
+            report = {"error": f"{type(exc).__name__}: {exc}"}
+        ok, reason = frame_ok(report)
+        if ok:
+            entry.update(ok=True, resolution=[width, height])
+            break
+        log(f"render {label} rejected: {reason}")
+    if not entry["ok"]:
+        path.unlink(missing_ok=True)
+        entry["reason"] = reason
+    return entry
+
+
 def render_previews(scene, job: contracts.JobSpec, target: Vector, distance: float) -> list[dict]:
     views = preview_views(job)
     scene.render.resolution_percentage = 100
@@ -443,25 +678,232 @@ def render_previews(scene, job: contracts.JobSpec, target: Vector, distance: flo
         path.parent.mkdir(parents=True, exist_ok=True)
         cam = add_camera(scene, target, distance * zoom, az, el, f"preview_cam_{i}")
         scene.camera = cam
-        entry: dict = {"path": str(path), "ok": False, "resolution": None, "attempts": 0}
-        reason = "not attempted"
-        for width, height in _PREVIEW_SIZES:
-            entry["attempts"] += 1
-            log(f"render {i + 1}/{total} azimuth={az:.1f} elev={el:.1f} {width}x{height}")
-            try:
-                report = render_frame(scene, path, width, height)
-            except Exception as exc:  # a preview is a nicety; never fail the job for it
-                report = {"error": f"{type(exc).__name__}: {exc}"}
-            ok, reason = frame_ok(report)
-            if ok:
-                entry.update(ok=True, resolution=[width, height])
-                break
-            log(f"render {i + 1}/{total} rejected: {reason}")
-        if not entry["ok"]:
-            path.unlink(missing_ok=True)
-            entry["reason"] = reason
-        results.append(entry)
+        results.append(_render_ladder(scene, path, f"{i + 1}/{total} azimuth={az:.1f} elev={el:.1f}"))
     return results
+
+
+# ----------------------------------------------------------- assembled preview
+
+
+def assembly_matrix(orientation: str, body: contracts.BodySpec) -> Matrix:
+    """4x4 matrix that maps handle coordinates ("H") onto the roller's output pose.
+
+    H is the pose the handles are built and used in: roller axis along x
+    through the origin, y up (away from the paper), z across the width.
+    ``upright`` output has the axis along +Z standing on the bottom end face
+    (centre at z = length / 2): ``W = (-h.z, h.y, h.x) + (0, 0, L / 2)``.
+    ``flat`` output has the axis along +Y resting on the bed (axis line at
+    x = 0, z = top_radius): ``W = (h.z, h.x, h.y) + (0, 0, top_radius)``.  In
+    both the pin-eye centre ``(+-(s + PLATE_THICKNESS / 2), 0, 0)`` lands on
+    the roller axis.
+    """
+    if orientation == "flat":
+        rot = Matrix(((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
+        offset = Vector((0.0, 0.0, body.top_radius))
+    else:
+        rot = Matrix(((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)))
+        offset = Vector((0.0, 0.0, body.length / 2.0))
+    m = rot.to_4x4()
+    m.translation = offset
+    return m
+
+
+#: reference pin: distance from the tip face to the Ø10 circle on its cone.
+#: Measured on ``assets/pin.stl``: tip face z = -40, 1 mm chamfer to the r = 4.9
+#: shaft, shaft to z = -50.333, cone r 4.9 -> 7 to z = -55 (the Ø10 circle sits
+#: 0.222 mm into the cone, at z = -50.556), head to z = -58.
+PIN_TIP_TO_EYE_CIRCLE = 10.556
+
+
+def pin_matrix(side: str, dims: handles.Dimensions) -> Matrix:
+    """Pose of the reference pin (``JobSpec.pin_stl``) in handle coordinates (H).
+
+    The pin STL lies along z centred on (x = 0, y = 200): tip face at z = -40
+    pointing to +z, head at z = -58.  It is turned tip-first towards the
+    roller so that the Ø10 circle on its cone stops on the outer face of the
+    end plate (x = ``plate_outer``) and the tip goes into the roller bore;
+    with ``x_tip = plate_outer - PIN_TIP_TO_EYE_CIRCLE`` a pin vertex (a, b, c)
+    lands at ``H = (x_tip - 40 - c, b - 200, a)``.  The female half is the
+    same turned 180 degrees about H's y axis: ``(-x, y, -z)``.
+    """
+    if side not in handles.SIDES:
+        raise ValueError(f"side must be one of {handles.SIDES}, got {side!r}")
+    m = Matrix(((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))).to_4x4()
+    m.translation = Vector((dims.plate_outer - PIN_TIP_TO_EYE_CIRCLE - 40.0, -200.0, 0.0))
+    if side == handles.FEMALE:
+        m = Matrix.Diagonal((-1.0, 1.0, -1.0, 1.0)) @ m
+    return m
+
+
+#: view direction of the assembled preview in handle coordinates (male side, above, front)
+_ASSEMBLED_VIEW_H = Vector((1.0, 0.75, 0.95))
+
+
+def _assembly_extent(
+    objects: Sequence[bpy.types.Object], right: Vector, up: Vector
+) -> tuple[Vector, Vector, float, float, float, float]:
+    """World-space bounds of the mesh objects and their extent in the image plane.
+
+    Returns ``(lo, hi, u_lo, u_hi, v_lo, v_hi)``: min / max corner of the union
+    of the objects' world-space bounding boxes, and the smallest / largest
+    projection of every transformed vertex onto ``right`` and ``up`` -- the
+    actual silhouette, which for rotated objects is noticeably smaller than
+    the projected boxes (the handles are turned by 90 degrees).
+    """
+    lo = np.full(3, math.inf)
+    hi = np.full(3, -math.inf)
+    u_lo = v_lo = math.inf
+    u_hi = v_hi = -math.inf
+    r = np.array(right, dtype=np.float64)
+    u = np.array(up, dtype=np.float64)
+    identity = np.eye(4)
+    for ob in objects:
+        me = ob.data
+        co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3).astype(np.float64)
+        m = np.array(ob.matrix_world, dtype=np.float64)
+        if not np.array_equal(m, identity):
+            co = co @ m[:3, :3].T + m[:3, 3]
+        lo = np.minimum(lo, co.min(axis=0))
+        hi = np.maximum(hi, co.max(axis=0))
+        pu, pv = co @ r, co @ u
+        u_lo, u_hi = min(u_lo, float(pu.min())), max(u_hi, float(pu.max()))
+        v_lo, v_hi = min(v_lo, float(pv.min())), max(v_hi, float(pv.max()))
+    return Vector(lo), Vector(hi), u_lo, u_hi, v_lo, v_hi
+
+
+def add_assembled_camera(
+    scene, orientation: str, body: contracts.BodySpec, objects: Sequence[bpy.types.Object]
+) -> bpy.types.Object:
+    """Orthographic camera on the assembly; linked, made ``scene.camera`` and returned.
+
+    The view direction is H's ``(1, 0.75, 0.95)`` turned into scene coordinates
+    (seen from the male half, from above and from the front) with the handle's
+    up direction as image up.  The extents are those of the actual vertices
+    projected onto the image's right and up axes; ``ortho_scale`` = 1.12 x the
+    larger of the two, the up extent scaled by the frame's aspect ratio (4:3
+    for the preview sizes, so x 4/3: ``ortho_scale`` spans the frame's longer
+    side and the other side is ``ortho_scale / aspect``); the frame is centred
+    on the silhouette.  The camera sits ``2 * diagonal + 50 mm`` out with
+    ``clip_end`` well beyond the assembly.  The aspect ratio is read from the
+    scene's resolution (set by the caller to the first size of the ladder).
+    """
+    rot = assembly_matrix(orientation, body).to_3x3()
+    d_w = (rot @ _ASSEMBLED_VIEW_H).normalized()  # subject -> camera
+    up_h = (rot @ Vector((0.0, 1.0, 0.0))).normalized()
+    f = -d_w
+    right = f.cross(up_h).normalized()
+    up = right.cross(f).normalized()
+    lo, hi, u_lo, u_hi, v_lo, v_hi = _assembly_extent(objects, right, up)
+    diag = (hi - lo).length
+    span_right, span_up = u_hi - u_lo, v_hi - v_lo
+    aspect = scene.render.resolution_x / scene.render.resolution_y
+    if aspect >= 1.0:  # landscape: ortho_scale spans the width, the height is ortho_scale / aspect
+        ortho = 1.12 * max(span_right, span_up * aspect)
+    else:  # portrait: Blender's AUTO sensor fit spans the height with ortho_scale
+        ortho = 1.12 * max(span_up, span_right / aspect)
+    cam_data = bpy.data.cameras.new("assembled_cam")
+    cam_data.type = "ORTHO"
+    cam_data.ortho_scale = ortho
+    cam_data.clip_end = max(2000.0, 4.0 * diag)
+    cam = bpy.data.objects.new("assembled_cam", cam_data)
+    scene.collection.objects.link(cam)
+    # camera axes: local X = right, local Y = up, local Z = -forward (looks down -Z)
+    axes = Matrix((right, up, -f)).transposed().to_4x4()
+    # centred on the silhouette in the image plane; along the view direction
+    # the assembly's bounding box stays where it was
+    centre = (
+        right * ((u_lo + u_hi) / 2.0)
+        + up * ((v_lo + v_hi) / 2.0)
+        + d_w * d_w.dot((lo + hi) / 2.0)
+    )
+    cam.matrix_world = Matrix.Translation(centre + d_w * (2.0 * diag + 50.0)) @ axes
+    scene.camera = cam
+    return cam
+
+
+def _remove_objects(objects: Sequence[bpy.types.Object]) -> None:
+    """Remove temporary objects together with their now-unused mesh / camera data."""
+    for ob in list(objects):
+        data = ob.data
+        bpy.data.objects.remove(ob, do_unlink=True)
+        if data is not None and data.users == 0:
+            if isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+            elif isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+
+
+def render_assembled_preview(
+    scene,
+    job: contracts.JobSpec,
+    roller_ob: bpy.types.Object,
+    handle_objs: dict[str, bpy.types.Object],
+    sizes: Sequence[tuple[int, int]] = _PREVIEW_SIZES,
+) -> dict:
+    """Workbench render of roller + handles (+ reference pin) to ``Outputs.assembled_preview``.
+
+    ``handle_objs`` maps each side to its built handle (H coordinates); they
+    are placed with :func:`assembly_matrix` and coloured per side, the roller
+    gets ``BODY_RGBA``.  ``job.pin_stl`` is imported once per side and placed
+    with :func:`pin_matrix` (file missing or import failing: skipped with a log
+    line).  ``sizes`` is the size ladder of :func:`_render_ladder` (default:
+    the preview sizes).  Never raises: returns the ladder entry (see
+    :func:`_render_ladder`) with ``ok = False`` and a ``reason`` when anything
+    went wrong.  The temporary camera and pin objects are removed before
+    returning.
+    """
+    path = Path(job.outputs.assembled_preview)
+    entry: dict = {"path": str(path), "ok": False, "resolution": None, "attempts": 0}
+    body, orientation = job.body, job.outputs.orientation
+    temp: list[bpy.types.Object] = []
+    cam = None
+    try:
+        placement = assembly_matrix(orientation, body)
+        setup_workbench(scene, vertex_colours=job.ink_rgb is not None)
+        # setup_workbench leaves SINGLE colouring without vertex colours;
+        # per-object colours only show with OBJECT
+        scene.display.shading.color_type = "OBJECT"
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGB"
+        scene.render.resolution_x, scene.render.resolution_y = sizes[0]  # framing follows this aspect
+        roller_ob.color = BODY_RGBA
+        for side, ob in handle_objs.items():
+            ob.color = HANDLE_RGBA[side]
+            ob.matrix_world = placement
+        objects = [roller_ob, *handle_objs.values()]
+        if job.pin_stl and Path(job.pin_stl).is_file():
+            try:
+                dims = handles.dimensions(body)
+                for side in handles.SIDES:
+                    before = set(bpy.data.objects)
+                    bpy.ops.wm.stl_import(filepath=job.pin_stl)
+                    fresh = [o for o in bpy.data.objects if o not in before]
+                    for o in fresh:
+                        o.color = PIN_RGBA
+                        o.matrix_world = placement @ pin_matrix(side, dims)
+                    temp.extend(fresh)
+                    objects.extend(fresh)
+            except Exception as exc:  # the pin is decoration: drop it, keep the render
+                log(f"pin import skipped ({type(exc).__name__}: {exc})")
+        cam = add_assembled_camera(scene, orientation, body, objects)
+        entry = _render_ladder(scene, path, "assembled", sizes)
+    except Exception as exc:  # a preview is a nicety; never fail the job for it
+        path.unlink(missing_ok=True)
+        entry["reason"] = f"{type(exc).__name__}: {exc}"
+        log(f"render assembled rejected: {entry['reason']}")
+    finally:
+        if cam is not None and scene.camera == cam:
+            scene.camera = None
+        if cam is not None:
+            temp.append(cam)
+        try:
+            _remove_objects(temp)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
+            log(f"assembled preview cleanup failed ({type(exc).__name__}: {exc})")
+    return entry
 
 
 # ----------------------------------------------------------------- main flow
@@ -483,15 +925,21 @@ def run(argv: list[str]) -> dict:
     if outputs.blend:
         outputs.blend = str(Path(outputs.blend).resolve())
     outputs.previews = [str(Path(p).resolve()) for p in outputs.previews]
+    outputs.handles = [str(Path(p).resolve()) for p in outputs.handles]
+    if outputs.assembled_preview:
+        outputs.assembled_preview = str(Path(outputs.assembled_preview).resolve())
     if job.relief_mesh:
         job.relief_mesh = str(Path(job.relief_mesh).resolve())
+    if job.pin_stl:
+        job.pin_stl = str(Path(job.pin_stl).resolve())
     raster_tris = load_relief_mesh(job.relief_mesh)  # fails fast on bad input
     if raster_tris is not None:
         log(f"relief_mesh: {len(raster_tris)} wrapped triangles from {job.relief_mesh}")
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    for raw in (outputs.stl, outputs.blend or "", *outputs.previews):
+    for raw in (outputs.stl, outputs.blend or "", *outputs.previews, *outputs.handles,
+                outputs.assembled_preview or ""):
         if raw:
             Path(raw).parent.mkdir(parents=True, exist_ok=True)
 
@@ -597,6 +1045,34 @@ def run(argv: list[str]) -> dict:
                     f"({entry.get('reason', 'unknown')}); file skipped"
                 )
 
+    # The two matching handles go after the roller previews (so they show in
+    # none of them) and after the .blend (so they are not saved in it).  A
+    # handle that does not build or export fails the job; the assembled
+    # preview is a nicety and only warns.
+    handles_info: list[dict] = []
+    assembled: dict | None = None
+    if outputs.handles:
+        dims = handles.dimensions(body)
+        handle_objs: dict[str, bpy.types.Object] = {}
+        for side, raw in zip(handles.SIDES, outputs.handles):
+            ob_h = build_handle(side, dims, job.handle)
+            info = export_handle_print_pose(ob_h, side, dims, Path(raw))
+            log(
+                f"handle {side} -> {info['path']} ({info['triangles']} triangles, "
+                f"{info['volume_mm3']:.1f} mm3)"
+            )
+            handles_info.append(info)
+            handle_objs[side] = ob_h
+        if outputs.assembled_preview:
+            assembled = render_assembled_preview(scene, job, ob, handle_objs)
+            if not assembled["ok"]:
+                warnings.append(
+                    f"assembled preview could not be rendered "
+                    f"({assembled.get('reason')}); file skipped"
+                )
+        for o in handle_objs.values():
+            bpy.data.objects.remove(o, do_unlink=True)
+
     seconds = time.time() - t0
     return {
         "triangles": triangles,
@@ -606,6 +1082,8 @@ def run(argv: list[str]) -> dict:
         "raster_triangles": 0 if raster_tris is None else int(len(raster_tris)),
         "warnings": warnings,
         "previews": previews,
+        "handles": handles_info,
+        "assembled_preview": assembled,
         "seconds": round(seconds, 2),
         "bbox": [
             [round(lo[0], 4), round(lo[1], 4), round(lo[2], 4)],

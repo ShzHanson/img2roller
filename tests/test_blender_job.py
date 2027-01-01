@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from img2roller import contracts
+from img2roller import contracts, handles
 from tests.stl_utils import (
     cell_center_a,
     cell_center_theta,
@@ -88,10 +88,17 @@ def scene_components(include_seam_pair: bool = True) -> list[contracts.Component
 
 
 def write_job(tmp_path, name, components, orientation="upright", previews=(), blend=False,
-              relief_mesh=None, ink_rgb=None):
+              relief_mesh=None, ink_rgb=None, body=BODY, handles=False, assembled_preview=False,
+              handle=None, pin_stl=None):
+    """Write a job JSON for ``components``; returns (path, spec).
+
+    ``handles=True`` asks for the two handle halves (``<name>_male.stl``,
+    ``<name>_female.stl``; ``handle`` defaults to the default HandleSpec),
+    ``assembled_preview=True`` additionally for ``preview_assembled.png``.
+    """
     spec = contracts.JobSpec(
         name=name,
-        body=BODY,
+        body=body,
         relief=contracts.ReliefSpec(),
         components=components,
         pattern_center=(0.0, 0.0),
@@ -100,9 +107,13 @@ def write_job(tmp_path, name, components, orientation="upright", previews=(), bl
             blend=str(tmp_path / f"{name}.blend") if blend else None,
             previews=[str(tmp_path / p) for p in previews],
             orientation=orientation,
+            handles=[str(tmp_path / f"{name}_{side}.stl") for side in HANDLE_SIDES] if handles else [],
+            assembled_preview=str(tmp_path / "preview_assembled.png") if assembled_preview else None,
         ),
         relief_mesh=relief_mesh,
         ink_rgb=ink_rgb,
+        handle=handle if handle is not None else (contracts.HandleSpec() if handles else None),
+        pin_stl=pin_stl,
     )
     path = tmp_path / f"{name}.json"
     spec.write_json(path)
@@ -1023,3 +1034,224 @@ def test_colour_split_by_geometry(tmp_path, orientation: str):
     assert payload["grey"] == 3 * payload["below"]
     assert payload["ink"] == 3 * (payload["polygons"] - payload["below"])
     assert payload["grey"] + payload["ink"] == payload["loops"]
+
+
+# ------------------------------------------------------------------- handles
+
+
+#: (radius, length) -> (male volume, female volume) in mm^3 with the default
+#: HandleSpec, measured by the Blender design probe (REFERENCE.md, not in the
+#: repository) after the crush-rib rework (ribs flat on the flanks, RIB_END 3)
+HANDLE_VOLUMES = {
+    (24.485, 78.0): (27068.680, 22200.382),
+    (10.0, 20.0): (13570.842, 10438.642),
+    (12.0, 30.0): (18990.904, 14122.604),
+    (60.0, 200.0): (45927.589, 41059.289),
+    (9.4, 16.2): (11356.413, 9300.973),
+    (100.0, 78.0): (41398.842, 36530.542),
+}
+#: the two handle halves in job order (``Outputs.handles``: male first)
+HANDLE_SIDES = handles.SIDES
+#: smallest triangle area a handle STL may contain (mm^2): the exact boolean
+#: and the exporter's default triangulation used to leave paper-thin slivers
+#: (< 0.001 mm^2, down to exactly 0) that some slicers reject
+MIN_TRIANGLE_AREA = 1e-3
+
+
+def _triangle_areas(tri: np.ndarray) -> np.ndarray:
+    """Area of every triangle of an (n, 3, 3) array."""
+    return 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+
+
+def _shell_count(faces: np.ndarray) -> int:
+    """Connected components of a welded triangle mesh (union-find over its edges)."""
+    parent = list(range(int(faces.max()) + 1))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b, c in faces:
+        for u, v in ((a, b), (b, c), (c, a)):
+            ru, rv = find(int(u)), find(int(v))
+            if ru != rv:
+                parent[ru] = rv
+    return len({find(int(i)) for i in np.unique(faces)})
+
+
+def _warm_fraction(path: Path) -> float:
+    """Fraction of pixels that are clearly warm (red over blue by > 0.15).
+
+    The assembled preview colours the male handle orange and the pin red;
+    the roller (blue-grey body, navy ink) and the grey background never get
+    there, so this count says whether a handle is in the frame.
+    """
+    rgb = np.asarray(Image.open(path).convert("RGB")).astype(np.float32) / 255.0
+    return float(((rgb[..., 0] - rgb[..., 2] > 0.15) & (rgb[..., 0] > 0.3)).mean())
+
+
+def _foreground_extent(path: Path) -> tuple[float, float, bool]:
+    """(width fraction, height fraction, touches the border) of the subject.
+
+    Foreground as in blender_job.frame_report: pixels differing from the
+    corner-median background by more than 0.04; the bounding box of those
+    pixels as fractions of the frame's width and height, and whether any of
+    them lies on the outermost 2-px border strips (something cut off).
+    """
+    rgb = np.asarray(Image.open(path).convert("RGB")).astype(np.float32) / 255.0
+    k = 16
+    corners = np.concatenate([
+        rgb[:k, :k].reshape(-1, 3), rgb[:k, -k:].reshape(-1, 3),
+        rgb[-k:, :k].reshape(-1, 3), rgb[-k:, -k:].reshape(-1, 3),
+    ])
+    background = np.median(corners, axis=0)
+    foreground = np.abs(rgb - background).max(axis=2) > 0.04
+    rows = np.flatnonzero(foreground.any(axis=1))
+    cols = np.flatnonzero(foreground.any(axis=0))
+    border = foreground[:2].any() or foreground[-2:].any() or foreground[:, :2].any() or foreground[:, -2:].any()
+    return (cols[-1] - cols[0] + 1) / rgb.shape[1], (rows[-1] - rows[0] + 1) / rgb.shape[0], bool(border)
+
+
+def test_handle_assembly_matrix_puts_eye_on_axis(tmp_path):
+    """assembly_matrix: in both output poses the pin-eye centre of either
+    half, (+-(s + PLATE_THICKNESS / 2), 0, 0) in handle coordinates, lands on
+    the roller's axis in the scene (upright: x = y = 0; flat: x = 0 and
+    z = top_radius), at the right place along it; the rotation is proper.
+
+    mathutils stores matrices as float32, so top_radius = 24.905 comes back
+    as 24.90500069 (7e-7 off): the tolerance is float32 rounding, 1e-5."""
+    code = (
+        _import_blender_job_code()
+        + "import json\n"
+        + "from mathutils import Vector\n"
+        + "body = bj.contracts.BodySpec()\n"
+        + "dims = bj.handles.dimensions(body)\n"
+        + "res = {}\n"
+        + "for orientation in ('upright', 'flat'):\n"
+        + "    M = bj.assembly_matrix(orientation, body)\n"
+        + "    eyes = {}\n"
+        + "    for side in bj.handles.SIDES:\n"
+        + "        sign = 1.0 if side == 'male' else -1.0\n"
+        + "        h = Vector((sign * (dims.s + bj.handles.PLATE_THICKNESS / 2.0), 0.0, 0.0))\n"
+        + "        eyes[side] = [float(v) for v in (M @ h)]\n"
+        + "    res[orientation] = {'eyes': eyes, 'det': M.to_3x3().determinant()}\n"
+        + "print('EYE ' + json.dumps(res))\n"
+    )
+    payload = _json_line(run_blender_code(code), "EYE ")
+    dims = handles.dimensions(BODY)
+    along = dims.s + handles.PLATE_THICKNESS / 2.0
+    atol = 1e-5  # float32 storage of mathutils.Matrix (see the docstring)
+    for orientation in ("upright", "flat"):
+        assert abs(payload[orientation]["det"] - 1.0) < 1e-12, orientation
+        for side in handles.SIDES:
+            sign = 1.0 if side == handles.MALE else -1.0
+            x, y, z = payload[orientation]["eyes"][side]
+            if orientation == "upright":
+                assert abs(x) < 1e-9 and abs(y) < 1e-9, (orientation, side, x, y, z)
+                assert abs(z - (BODY.length / 2.0 + sign * along)) < atol, (side, z)
+            else:
+                assert abs(x) < 1e-9 and abs(z - BODY.top_radius) < atol, (orientation, side, x, y, z)
+                assert abs(y - sign * along) < atol, (side, y)
+
+
+@pytest.mark.parametrize(("radius", "length"), sorted(HANDLE_VOLUMES))
+def test_handles_are_closed_single_shells(tmp_path, radius, length):
+    """``handles=True`` on the six reference rollers: the payload lists both
+    halves (male, then female), each STL is one closed shell (every welded
+    edge has exactly 2 faces, one connected component) without degenerate
+    triangles (every triangle at least 0.001 mm^2), the volume is the probe's
+    reference and the print bounding box is ``handles.print_bbox``.  No
+    assembled preview was requested."""
+    body = contracts.BodySpec.with_radius(radius, length)
+    job, _ = write_job(tmp_path, "handles", [], body=body, handles=True)
+    proc, _ = run_job(job)
+    payload = ok_payload(proc)
+    entries = payload["handles"]
+    assert [e["side"] for e in entries] == ["male", "female"]
+    assert payload["assembled_preview"] is None
+    assert payload["warnings"] == []
+    assert not (tmp_path / "preview_assembled.png").exists()
+
+    dims = handles.dimensions(body)
+    for entry, side, ref_volume in zip(entries, handles.SIDES, HANDLE_VOLUMES[(radius, length)]):
+        path = Path(entry["path"])
+        assert entry["path"] == str(tmp_path / f"handles_{side}.stl")
+        assert path.is_file() and path.stat().st_size > 0, f"{side}: no STL"
+        tri = read_stl(path)
+        assert len(tri) == entry["triangles"] > 0
+        faces = weld(tri)
+        counts = edge_face_counts(faces)
+        assert (counts == 2).all(), f"{side}: {(counts != 2).sum()} edges without exactly 2 faces"
+        assert _shell_count(faces) == 1, f"{side}: not one connected shell"
+        areas = _triangle_areas(tri)
+        assert areas.min() >= MIN_TRIANGLE_AREA, (
+            f"{side}: {int((areas < MIN_TRIANGLE_AREA).sum())} triangles below "
+            f"{MIN_TRIANGLE_AREA} mm^2, smallest {areas.min():.2e} mm^2"
+        )
+        volume = signed_volume(tri)
+        assert abs(volume - ref_volume) < 1.0, f"{side}: volume {volume:.3f} vs {ref_volume}"
+        assert abs(volume - entry["volume_mm3"]) < 0.05, side  # STL is float32
+        lo, hi = handles.print_bbox(side, dims)
+        points = tri.reshape(-1, 3)
+        assert np.allclose(points.min(axis=0), lo, atol=1e-3), f"{side}: min {points.min(axis=0)}"
+        assert np.allclose(points.max(axis=0), hi, atol=1e-3), f"{side}: max {points.max(axis=0)}"
+        assert entry["bbox_mm"][0] == pytest.approx(lo, abs=1e-3), side
+        assert entry["bbox_mm"][1] == pytest.approx(hi, abs=1e-3), side
+
+
+def test_assembled_preview_renders(tmp_path):
+    """handles + assembled_preview + reference pin on the default roller, with
+    the three roller previews: the assembly renders at 1600x1200 (handles
+    visible), the three roller previews of the same job are still valid and
+    show no handle (the handles are built only after them)."""
+    previews = ("preview_low.png", "preview_mid.png", "preview_back.png")
+    job, _ = write_job(
+        tmp_path, "assembly", scene_components(), previews=previews, handles=True,
+        assembled_preview=True, pin_stl=str(ROOT / "assets" / "pin.stl"),
+    )
+    proc, _ = run_job(job)
+    payload = ok_payload(proc)
+    assert payload["warnings"] == []
+    assert len(payload["handles"]) == 2
+    assembled = payload["assembled_preview"]
+    assert assembled["ok"] is True, assembled
+    assert assembled["resolution"] == [1600, 1200]
+    assert assembled["attempts"] == 1
+    assert assembled["path"] == str(tmp_path / "preview_assembled.png")
+    _assert_valid_preview(tmp_path / "preview_assembled.png", assembled["resolution"])
+    warm = _warm_fraction(tmp_path / "preview_assembled.png")
+    print(f"\npreview_assembled.png: warm (handle / pin) fraction {warm:.4f}")
+    assert warm > 0.02, f"no handle visible in the assembled preview ({warm:.4f} warm)"
+    # the camera frames the actual vertices: the subject fills the frame on
+    # its long side (1 / 1.12 = 89 %), not the seven tenths of the box corners,
+    # and nothing of it is cut off at the border
+    width_frac, height_frac, touches_border = _foreground_extent(tmp_path / "preview_assembled.png")
+    print(f"preview_assembled.png: subject covers {width_frac:.1%} of the width, {height_frac:.1%} of the height")
+    assert max(width_frac, height_frac) >= 0.85, (width_frac, height_frac)
+    assert not touches_border, (width_frac, height_frac)
+
+    assert len(payload["previews"]) == 3
+    for i, name in enumerate(previews):
+        entry = payload["previews"][i]
+        assert entry["ok"] is True, f"{name}: {entry.get('reason')}"
+        _assert_valid_preview(tmp_path / name, entry["resolution"])
+        assert _warm_fraction(tmp_path / name) < 0.001, f"{name}: a handle shows in a roller preview"
+    # the two overview frames keep their 12%-margin framing: nothing of the
+    # assembly reaches the border (the handles would stick out above the roller)
+    for name in (previews[0], previews[2]):
+        m = _preview_ink_metrics(tmp_path / name)
+        assert m["border_max_delta"] <= 0.02, f"{name}: something reaches the frame border"
+
+
+def test_job_without_handles_adds_nothing(tmp_path):
+    """A job without ``handle``: the payload carries an empty handle list and
+    no assembled preview, and no handle file or assembly PNG is written."""
+    job, _ = write_job(tmp_path, "plain", [])
+    proc, _ = run_job(job)
+    payload = ok_payload(proc)
+    assert payload["handles"] == []
+    assert payload["assembled_preview"] is None
+    assert not (tmp_path / "preview_assembled.png").exists()
+    assert sorted(p.name for p in tmp_path.glob("*.stl")) == ["plain.stl"]

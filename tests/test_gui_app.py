@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import time
@@ -13,8 +14,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from img2roller.gui import find_icon, jobs
-from img2roller.gui.app import App, NumberControl, clamp_size, draw_roller
+from img2roller.gui import find_icon, jobs, schematic
+from img2roller.gui.app import App, ImageLabel, NumberControl, clamp_size, draw_roller
 from img2roller.gui.params import GuiParams, RADIUS_SLIDER
 
 pytest.importorskip("tkinter")
@@ -223,6 +224,10 @@ def test_generate_runs_the_full_pipeline(app, tmp_path) -> None:
     tabs = app.result_tabs()
     assert [t for t in tabs if t.startswith("渲染")] == ["渲染 1", "渲染 2", "渲染 3"]
     assert "报告" in tabs
+    # the two handles were built for this roller and the assembled preview rendered
+    assert (out / "打印滚筒把1.stl").stat().st_size > 0
+    assert (out / "打印滚筒把2.stl").stat().st_size > 0
+    assert "装配预览" in tabs and tabs.index("装配预览") < tabs.index("报告")
     assert not app.generate_button.instate(["disabled"])
     assert not app.radius_control.entry.instate(["disabled"])
     assert app.progress.winfo_manager() == ""
@@ -396,3 +401,180 @@ def test_right_resize_wraps_the_readouts(app) -> None:
     app._on_right_resize(_PanelEvent())
     assert [label.cget("wraplength") for label in app._readout_labels] == [492, 492, 492]
     assert app._warning_label.cget("wraplength") == 492
+
+
+# ---------------------------------------------------- handles (v0.3.0)
+
+
+def _old_roller_coords(radius: float, length: float, relief: float, print_height, w: int, h: int):
+    """Canvas outline of the bare roller exactly as draw_roller fitted it before
+    the handles existed (roller-only box, same caption space)."""
+    g = schematic.side_view(radius, length, relief, print_height)
+    xs = [x for x, _y in g["outline"]]
+    ys = [y for _x, y in g["outline"]]
+    view = schematic.fit_view(min(xs), max(xs), min(ys), max(ys), w, h - 90, 24)
+    view = dataclasses.replace(view, cy=view.cy + 54)
+    return [c for x, y in g["outline"] for c in view.pt(x, y)]
+
+
+def test_draw_roller_with_and_without_handles(root) -> None:
+    """handles=True adds the two handle outlines above the roller; False = bare roller."""
+    c = tk.Canvas(root, width=600, height=260)
+    ids = draw_roller(c, 24.485, 78.0, 0.42, 60.0, 600, 260, handles=True)
+    assert {"handle_male", "handle_female"} <= set(ids)
+    assert len(c.find_all()) == 10  # outline, band, print, bore, axis, 3 captions, 2 handles
+    male, female, outline = (c.coords(ids[k]) for k in ("handle_male", "handle_female", "outline"))
+    assert len(male) == len(female) == 12  # six points each
+    # the handles sit above the roller (canvas y grows downwards)
+    assert max(male[1::2]) < min(outline[1::2])
+    assert max(female[1::2]) < min(outline[1::2])
+    # male on the right (+x), female on the left (-x), meeting at the mating plane x = 0
+    assert min(male[0::2]) == max(female[0::2])
+    assert max(male[0::2]) > max(outline[0::2]) and min(female[0::2]) < min(outline[0::2])
+    assert min(male[0::2]) > min(outline[0::2]) and max(female[0::2]) < max(outline[0::2])
+    # 带榫 in yellow, 带槽 in blue, like the assembled preview in the README
+    assert c.itemcget(ids["handle_male"], "fill") == "#fbd38d"
+    assert c.itemcget(ids["handle_male"], "outline") == "#b7791f"
+    assert c.itemcget(ids["handle_female"], "fill") == "#90cdf4"
+    assert c.itemcget(ids["handle_female"], "outline") == "#2b6cb0"
+    assert float(c.itemcget(ids["handle_male"], "width")) == 2.0
+    assert c.itemcget(ids["caption_bottom"], "text").endswith(" · 握把按本次尺寸配套")
+    # the handles take part in the fit: everything stays inside the canvas, and
+    # the handle tops keep clear of the two caption lines (54 px reserved above)
+    x0, y0, x1, y1 = c.bbox("all")
+    assert 0 <= x0 and x1 <= 600 and 0 <= y0 and y1 <= 260
+    for key in ("handle_male", "handle_female"):
+        hx0, hy0, hx1, hy1 = c.bbox(ids[key])
+        assert 24 <= hx0 and hx1 <= 576 and 54 <= hy0 and hy1 <= 206
+    drawn_with_handles = max(outline[1::2]) - min(outline[1::2])
+
+    bare = draw_roller(c, 24.485, 78.0, 0.42, 60.0, 600, 260, handles=False)
+    assert not ({"handle_male", "handle_female"} & set(bare))
+    assert len(c.find_all()) == 8
+    assert c.itemcget(bare["caption_bottom"], "text") == "总长 78 mm · 轴孔 Ø10 mm · 侧视图按比例"
+    outline_bare = c.coords(bare["outline"])
+    assert max(outline_bare[1::2]) - min(outline_bare[1::2]) > drawn_with_handles
+    assert outline_bare == pytest.approx(_old_roller_coords(24.485, 78.0, 0.42, 60.0, 600, 260))
+
+    # the keyword defaults to True: the plain call now fits the handles too
+    default_ids = draw_roller(c, 24.485, 78.0, 0.42, None, 600, 260)
+    assert {"handle_male", "handle_female"} <= set(default_ids)
+    assert c.coords(default_ids["outline"]) != pytest.approx(
+        _old_roller_coords(24.485, 78.0, 0.42, None, 600, 260)
+    )
+
+
+def test_handle_controls_round_trip(app) -> None:
+    """握把配合 entry and 不生成配套握把 checkbox feed GuiParams and get refilled."""
+    assert app.handle_fit_var.get() == "0.25"  # __init__ ran apply_params(GuiParams())
+    assert app.no_handles_var.get() is False
+    p, errors = app.read_params()
+    assert errors == [] and p.handle_fit == 0.25 and p.no_handles is False
+    assert "--no-handles" not in p.to_argv("x.png", "out")
+    app.handle_fit_var.set("")  # blank = the default
+    assert app.read_params() == (GuiParams(), [])
+    app.handle_fit_var.set("0.4")
+    assert app.read_params()[0].handle_fit == 0.4
+    app.handle_fit_var.set("abc")
+    params, errors = app.read_params()
+    assert params.handle_fit == 0.25 and any("握把配合" in m for m in errors)
+    app.handle_fit_var.set("0.4")
+    app.no_handles_var.set(True)
+    p, errors = app.read_params()
+    assert errors == [] and p.no_handles is True
+    assert "--no-handles" in p.to_argv("x.png", "out")
+    wanted = replace(GuiParams(), handle_fit=0.6, no_handles=True)
+    app.apply_params(wanted)
+    assert app.handle_fit_var.get() == "0.6" and app.no_handles_var.get() is True
+    assert app.read_params() == (wanted, [])
+    app.apply_params(GuiParams())
+    assert app.read_params() == (GuiParams(), [])
+    # both belong to the form: frozen while a generate job runs, live again afterwards
+    check = next(
+        w
+        for w in app._form_inputs
+        if isinstance(w, ttk.Checkbutton) and w.cget("text") == "不生成配套握把"
+    )
+    assert app._handle_fit_entry in app._form_inputs
+    app._set_form_enabled(False)
+    assert app._handle_fit_entry.instate(["disabled"]) and check.instate(["disabled"])
+    app._set_form_enabled(True)
+    assert not app._handle_fit_entry.instate(["disabled"]) and not check.instate(["disabled"])
+
+
+def test_handle_controls_request_a_preview(app) -> None:
+    """Editing either handle control asks for a new preview like every other field."""
+    app.start()
+    for var, value in ((app.handle_fit_var, "0.3"), (app.no_handles_var, True)):
+        if app._preview_after is not None:
+            app.after_cancel(app._preview_after)
+            app._preview_after = None
+        var.set(value)
+        assert app._preview_after is not None, type(var).__name__
+    assert app.read_params()[0].handle_fit == 0.3
+    assert app.read_params()[0].no_handles is True
+
+
+def test_assembled_preview_tab_follows_the_file(root, tmp_path) -> None:
+    """The 装配预览 page appears only when preview_assembled.png exists, before 报告."""
+    preview_dir = tmp_path / "img2roller_gui_t"
+    app = App(root, preview_dir=preview_dir)
+
+    def outcome_for(name: str, files: dict[str, object]) -> jobs.RunOutcome:
+        out = tmp_path / name
+        out.mkdir()
+        for rel, content in files.items():
+            if isinstance(content, tuple):
+                _make_png(out / rel, *content)
+            else:
+                (out / rel).write_text(content, encoding="utf-8")
+        return jobs.RunOutcome(exit_code=0, stdout="", stderr="", out_dir=out)
+
+    renders = {f"preview_roller_{i}.png": (40, 30) for i in (1, 2, 3)}
+    # e.g. --no-render / --no-handles: no assembled preview, no such page
+    app._show_results(outcome_for("out_a", {**renders, "report.txt": "img2roller 报告"}))
+    assert app.result_tabs() == ["印在纸上", "滚筒尺寸", "渲染 1", "渲染 2", "渲染 3", "报告"]
+    assert "装配预览" not in app._result_tabs
+    # a later run with handles and rendering on: the page lands ahead of the existing 报告
+    app._show_results(
+        outcome_for(
+            "out_b",
+            {**renders, "report.txt": "报告 b", "preview_assembled.png": (40, 30)},
+        )
+    )
+    tabs = app.result_tabs()
+    assert tabs == ["印在纸上", "滚筒尺寸", "渲染 1", "渲染 2", "渲染 3", "装配预览", "报告"]
+    page = app._result_tabs["装配预览"]
+    assert isinstance(page, ImageLabel)
+    assert page.source_path == tmp_path / "out_b" / "preview_assembled.png"
+    # selection logic unchanged: the first render page is shown
+    assert app._notebook.tab(app._notebook.select(), "text") == "渲染 1"
+
+    # a fresh window whose run only produced the assembled preview (no roller renders)
+    fresh = App(root, preview_dir=tmp_path / "img2roller_gui_f")
+    fresh._show_results(
+        outcome_for("out_c", {"report.txt": "报告 c", "preview_assembled.png": (40, 30)})
+    )
+    assert fresh.result_tabs() == ["印在纸上", "滚筒尺寸", "装配预览", "报告"]
+    assert fresh._notebook.tab(fresh._notebook.select(), "text") == "报告"
+    app.cleanup()
+    fresh.cleanup()
+
+
+def test_report_text_uses_the_ui_font(root, tmp_path) -> None:
+    """The 报告 page's Text uses the window UI font, never the bare default."""
+    import tkinter.font as tkfont
+
+    preview_dir = tmp_path / "img2roller_gui_t"
+    app = App(root, preview_dir=preview_dir)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "report.txt").write_text("img2roller 报告", encoding="utf-8")
+    app._show_results(jobs.RunOutcome(exit_code=0, stdout="", stderr="", out_dir=out))
+    # a bare Text gets TkFixedFont, whose Latin-only face makes Tk paint some
+    # CJK lines one row off; the report must carry the window's own font
+    font = app._report_text.cget("font")
+    assert font != "TkFixedFont"
+    assert font == str(tkfont.nametofont("TkDefaultFont"))
+    assert tkfont.nametofont(font).actual() == tkfont.nametofont("TkDefaultFont").actual()
+    app.cleanup()

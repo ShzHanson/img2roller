@@ -1,11 +1,12 @@
 """End-to-end tests for the command line interface (:mod:`img2roller.cli`).
 
 The picture-stage tests run without Blender; one test drives the full
-pipeline (STL, .blend, preview renders, bundled handles) in both relief
-modes (``--relief-mode raster`` / ``vector``) and additionally checks the
-mirror direction of the pattern on the printed roller through the exported
-STL.  That Blender test skips itself when no blender.exe is found or when
-``img2roller/blender_job.py`` is missing.
+pipeline (STL, .blend, preview renders, the two generated handles, the
+assembled preview, the bundled pin) in both relief modes (``--relief-mode
+raster`` / ``vector``) and additionally checks the mirror direction of the
+pattern on the printed roller through the exported STL.  That Blender test
+skips itself when no blender.exe is found or when ``img2roller/blender_job.py``
+is missing.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from PIL import Image
 from img2roller import contracts, imaging, layout, runner
 from img2roller import cli as cli_module
 from img2roller.cli import main
-from tests.stl_utils import outer_ink_mask, read_stl
+from tests.stl_utils import edge_face_counts, outer_ink_mask, read_stl, weld
 
 #: the in-Blender modelling script shipped inside the package
 BLENDER_JOB_SCRIPT = Path(runner.__file__).with_name("blender_job.py")
@@ -184,6 +185,7 @@ def test_report_json_contract_keys(tmp_path: Path) -> None:
         "mask",
         "relief_components",
         "blender",
+        "handles",
         "warnings",
         "outputs",
     ):
@@ -191,6 +193,8 @@ def test_report_json_contract_keys(tmp_path: Path) -> None:
     assert report["image_px"] == [IMAGE_W, IMAGE_H]
     assert report["options"]["mode"] == "dark"
     assert report["blender"] is None  # mask-only never ran Blender
+    assert report["handles"] is None  # ... and so built no handles either
+    assert "handles" not in report["outputs"] and "assembled_preview" not in report["outputs"]
     for key in ("length", "radius", "relief_height", "top_radius", "circumference", "band_length"):
         assert key in report["body"], f"report.body lacks {key!r}"
     for key in (
@@ -338,6 +342,10 @@ def test_out_of_range_numeric_options_exit_two(
         ["--relief", "inf"],
         ["--width-mm", "inf"],
         ["--height-mm", "nan"],
+        ["--handle-fit", "-0.1"],
+        ["--handle-fit", "0.61"],
+        ["--handle-fit", "inf"],
+        ["--handle-fit", "nan"],
     ]
     for extra in cases:
         assert main(["whatever.png", *extra]) == 2, f"expected exit 2 for {extra}"
@@ -454,6 +462,9 @@ def test_stale_outputs_are_removed_before_a_new_run(
         out / "report.json",
         out / "report.txt",
         out / "sample_roller.stl",
+        out / "打印滚筒把1.stl",
+        out / "打印滚筒把2.stl",
+        out / "preview_assembled.png",
     ]
     for path in stale:
         path.write_text("old junk", encoding="utf-8")
@@ -527,7 +538,7 @@ def test_full_pipeline_with_blender(
     monkeypatch: pytest.MonkeyPatch,
     relief_mode: str,
 ) -> None:
-    """Full run in both relief modes: STL/blend/previews/accessories exist and
+    """Full run in both relief modes: STL/blend/previews/handles/pin exist and
     the roller surface carries the MIRRORED picture (checked against the STL).
     The output dir is passed RELATIVE to prove the CLI resolves it against the
     caller's cwd.  Raster mode additionally proves the relief triangles keep
@@ -560,9 +571,15 @@ def test_full_pipeline_with_blender(
     # the parsed --ink-rgb default must reach the Blender job as a JSON list
     spec = json.loads((out / "debug" / "job.json").read_text(encoding="utf-8"))
     assert spec["ink_rgb"] == [29, 56, 110]
-    for accessory in ("打印滚筒把1.stl", "打印滚筒把2.stl", "销钉.stl"):
+    handle_names = ("打印滚筒把1.stl", "打印滚筒把2.stl")
+    for accessory in (*handle_names, "销钉.stl"):
         path = out / accessory
         assert path.is_file() and path.stat().st_size > 0, f"missing {accessory}"
+    # both generated handle halves are closed shells: every welded edge has
+    # exactly two faces
+    for accessory in handle_names:
+        counts = edge_face_counts(weld(read_stl(out / accessory)))
+        assert (counts == 2).all(), f"{accessory}: {(counts != 2).sum()} edges without exactly 2 faces"
 
     report = _read_report(out)
     assert report["blender"] is not None
@@ -573,6 +590,17 @@ def test_full_pipeline_with_blender(
     )
     # report.json only lists preview files that really exist
     assert len(report["outputs"]["previews"]) == 3
+    # the two handles fitted to this roller, and the assembly render
+    assert [h["side"] for h in report["handles"]] == ["male", "female"]
+    assert all(h["volume_mm3"] > 0 and h["triangles"] > 0 for h in report["handles"])
+    assert report["outputs"]["handles"] == list(handle_names)
+    assert report["outputs"]["assembled_preview"] == "preview_assembled.png"
+    _assert_preview_frame(out / "preview_assembled.png")
+    assert report["blender"]["assembled_preview"]["ok"] is True
+    assert report["options"]["handles"] is True
+    assert report["options"]["handle_fit"] == 0.25
+    assert spec["handle"] == {"rib_height": 0.25}
+    assert spec["outputs"]["handles"] == [str(out / n) for n in handle_names]
     if relief_mode == "raster":
         assert report["blender"]["raster_triangles"] > 0
 
@@ -646,3 +674,55 @@ def test_full_pipeline_with_blender(
         f"STL relief volume {vol_stl:.6f} mm^3 differs from the .npy volume {vol_npy:.6f}"
     )
     print(f"raster relief signed volume: STL={vol_stl:.4f} mm^3, npy={vol_npy:.4f} mm^3")
+
+
+def test_no_handles_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """--no-handles --no-render: Blender runs (roller STL + bundled pin) but no
+    handle STL and no assembled preview appear; job.json asks for none and the
+    report records the choice."""
+    try:
+        blender = runner.find_blender()
+    except FileNotFoundError:
+        blender = None
+    if blender is None or not BLENDER_JOB_SCRIPT.is_file():
+        pytest.skip("no blender.exe found or blender_job.py missing")
+
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    assert main([str(img), "-o", str(out), "--no-handles", "--no-render"]) == 0
+    capsys.readouterr()
+
+    assert (out / "sample_roller.stl").stat().st_size > 0
+    for name in ("打印滚筒把1.stl", "打印滚筒把2.stl", "preview_assembled.png",
+                 "preview_roller_1.png"):
+        assert not (out / name).exists(), f"{name} was written although not requested"
+    assert (out / "销钉.stl").stat().st_size > 0  # the pin is still copied
+
+    spec = json.loads((out / "debug" / "job.json").read_text(encoding="utf-8"))
+    assert spec["handle"] is None and spec["outputs"]["handles"] == []
+    assert spec["outputs"]["assembled_preview"] is None
+    assert spec["pin_stl"]  # the pin path still reaches the job (unused here)
+
+    report = _read_report(out)
+    assert report["blender"] is not None
+    assert report["blender"]["handles"] == []
+    assert report["blender"]["assembled_preview"] is None
+    assert report["handles"] is None
+    assert report["options"]["handles"] is False
+    assert report["options"]["handle_fit"] == 0.25  # the default is still recorded
+    assert "handles" not in report["outputs"]
+    assert "assembled_preview" not in report["outputs"]
+
+
+def test_handle_fit_reaches_the_job(tmp_path: Path) -> None:
+    """--handle-fit is recorded in the report; --mask-only never asks Blender
+    for handles, so job.json carries no handle spec for them."""
+    img = _make_image(tmp_path)
+    out = tmp_path / "out"
+    assert main([str(img), "-o", str(out), "--mask-only", "--handle-fit", "0.4"]) == 0
+    spec = json.loads((out / "debug" / "job.json").read_text(encoding="utf-8"))
+    assert spec["handle"] is None  # --mask-only builds no handles
+    assert spec["outputs"]["handles"] == []
+    report = _read_report(out)
+    assert report["options"]["handle_fit"] == 0.4
+    assert report["handles"] is None

@@ -5,8 +5,9 @@ Usage::
     python -m img2roller INPUT [options]
 
 Pipeline: load image -> ink mask -> layout on the band -> surface canvas ->
-traced components -> Blender job (STL / .blend / previews) -> report.  All
-user-facing messages are Chinese; :func:`main` returns a process exit code
+traced components -> Blender job (STL / .blend / previews / the two handles
+fitted to this roller / assembled preview) -> report.  All user-facing
+messages are Chinese; :func:`main` returns a process exit code
 (0 ok, 2 argument/layout/image errors, 3 Blender not found, 4 job failed).
 """
 from __future__ import annotations
@@ -24,9 +25,10 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import __version__, contracts, imaging, layout, relief, runner
+from . import __version__, contracts, handles, imaging, layout, relief, runner
 
-#: where the bundled handle / pin STLs may live, relative to this package
+#: where the bundled pin STL may live, relative to this package (the two
+#: handles are not bundled any more: they are modelled to fit each roller)
 _ASSET_SEARCH = (
     Path(__file__).resolve().parents[2] / "assets",
     Path(__file__).resolve().parents[1] / "assets",
@@ -35,15 +37,22 @@ _ASSET_SEARCH = (
 
 #: asset file name in ``assets/`` -> file name written into the output directory
 _ASSET_NAMES = {
-    "handle_1.stl": "打印滚筒把1.stl",
-    "handle_2.stl": "打印滚筒把2.stl",
     "pin.stl": "销钉.stl",
 }
+
+#: file names of the two generated handle halves in the output directory
+#: (male with the tenons first, then the female with the mortises)
+_HANDLE_STLS = tuple(handles.HANDLE_FILE_NAMES[side] for side in handles.SIDES)
+
+#: file name of the assembled preview (roller + handles + pin)
+_ASSEMBLED_PREVIEW = "preview_assembled.png"
 
 #: fixed tail of the human-readable report
 _PRINT_ADVICE = (
     "打印建议：默认 upright 姿态直接切片；层高 0.10–0.16 mm；凸起高 0.42 mm；"
-    "PLA/PETG 均可，TPU 更柔软贴纸；先把两根销钉插入滚筒两端的 Ø10 孔，再套上两个滚筒把。"
+    "PLA/PETG 均可，TPU 更柔软贴纸。装配：两根销钉从两端插进滚筒的 Ø10 孔（锥面朝里），"
+    "把带榫的滚筒把 1 和带槽的滚筒把 2 从两侧对准、压紧到底；拆开时直接把两个握把拉开。"
+    "握把按本次滚筒尺寸生成，侧躺打印、不需要支撑。"
 )
 
 #: estimated triangle count above which the run warns about a huge STL
@@ -89,7 +98,7 @@ def _save_mask_png(mask: np.ndarray, path: str | Path) -> None:
 
 
 def _find_assets_dir() -> Path | None:
-    """Locate the bundled ``assets/`` folder with handle and pin STLs."""
+    """Locate the bundled ``assets/`` folder with the pin STL."""
     for base in _ASSET_SEARCH:
         if all((base / name).is_file() for name in _ASSET_NAMES):
             return base
@@ -106,6 +115,7 @@ _RANGE_RULES: tuple[tuple[str, str, float, float], ...] = (
     ("--min-line-mm", "min_line_mm", 0.0, 50.0),
     ("--min-island-mm2", "min_island_mm2", 0.0, 10_000.0),
     ("--margin-mm", "margin_mm", 0.0, 500.0),
+    ("--handle-fit", "handle_fit", 0.0, contracts.RIB_HEIGHT_MAX),
 )
 
 #: numeric options that must be a finite number in ``(0, max]`` when given
@@ -150,7 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m img2roller",
         description="给一张图片，自动生成能把它印出来的 3D 打印滚章滚筒（STL），"
-        "并附带配套的两个滚筒把和一根销钉。",
+        "并附带配套的两个滚筒把和一根销钉（滚筒把按本次滚筒尺寸生成）。",
         epilog="示例：\n"
         "  python -m img2roller photo.png\n"
         "  python -m img2roller photo.png --mode outline --repeat 2\n"
@@ -247,11 +257,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--orientation", choices=("upright", "flat"), default="upright",
         help="STL 姿态：upright=轴竖直（FDM 打印最圆），flat=轴横躺在打印床上（默认 upright）",
     )
+    roller.add_argument(
+        "--handle-fit", type=float, default=contracts.DEFAULT_RIB_HEIGHT, metavar="F",
+        help="握把对接处的防松筋高度 mm，0–0.6（默认 0.25）：太紧装不进就调小，太松就调大，"
+        "0 = 只定位不夹紧",
+    )
     run = parser.add_argument_group("运行")
     run.add_argument("--no-blend", action="store_true", help="不保存 .blend 文件")
     run.add_argument(
         "--no-render", action="store_true",
-        help="不渲染 3 张滚筒预览图（整体、图案特写、背面三个角度）",
+        help="不渲染预览图（3 张滚筒预览和 1 张装配预览）",
+    )
+    run.add_argument(
+        "--no-handles", action="store_true",
+        help="不生成配套的两个握把",
     )
     run.add_argument(
         "--mask-only", action="store_true",
@@ -325,12 +344,22 @@ def _build_report(
         "orientation": args.orientation,
         "blend": not args.no_blend,
         "render": not args.no_render,
+        "handles": not args.no_handles,
+        "handle_fit": args.handle_fit,
         "mask_only": args.mask_only,
         "blender": args.blender,
         "ink_rgb": list(_parse_ink_rgb(args.ink_rgb)),
         "quiet": args.quiet,
         "out": str(Path(args.out)) if args.out else None,
     }
+    # the two handle halves the Blender job wrote (None = none were built);
+    # their paths go into report.json relative to the output folder
+    handle_stats = None
+    if blender_stats is not None and blender_stats.get("handles"):
+        handle_stats = [
+            {**entry, "path": _report_path(str(entry["path"]), out_dir)}
+            for entry in blender_stats["handles"]
+        ]
     return {
         "version": __version__,
         # privacy: report.json is the file people attach when asking for help,
@@ -364,6 +393,7 @@ def _build_report(
         },
         "relief_components": relief_components,
         "blender": blender_stats,
+        "handles": handle_stats,
         "warnings": list(warnings),
         "outputs": {
             "stl": _report_path(job.outputs.stl, out_dir),
@@ -372,7 +402,7 @@ def _build_report(
             "previews": [
                 _report_path(p, out_dir) for p in job.outputs.previews if Path(p).is_file()
             ],
-            **{key: _report_path(str(v), out_dir) for key, v in extra_outputs.items()},
+            **{key: _report_value(v, out_dir) for key, v in extra_outputs.items()},
         },
         "elapsed_seconds": round(elapsed, 2),
     }
@@ -408,6 +438,16 @@ def _report_text(report: dict[str, Any]) -> str:
         lines.append(text)
     else:
         lines.append("Blender：未运行（--mask-only）")
+    handles = report.get("handles")
+    if handles:
+        parts = "、".join(
+            f"{Path(h['path']).name} {h['volume_mm3']:.0f} mm³" for h in handles
+        )
+        lines.append(f"握把：{parts}，对接防松筋高度 {report['options']['handle_fit']:g} mm")
+    elif not report["options"]["handles"]:
+        lines.append("握把：未生成（--no-handles）")
+    else:
+        lines.append(f"握把：未生成（{'--mask-only' if blender is None else 'Blender 未输出'}）")
     if report["warnings"]:
         lines.append("警告：")
         lines.extend(f"  - {w}" for w in report["warnings"])
@@ -441,10 +481,12 @@ def _remove_stale_outputs(out_dir: Path, debug_dir: Path, name: str) -> None:
         out_dir / f"{name}_roller.blend",
         out_dir / f"{name}_roller.blend1",
         *(out_dir / f"preview_roller_{i}.png" for i in (1, 2, 3)),
+        out_dir / _ASSEMBLED_PREVIEW,
         out_dir / "preview_print.png",
         out_dir / "report.json",
         out_dir / "report.txt",
         *(out_dir / dst for dst in _ASSET_NAMES.values()),
+        *(out_dir / name for name in _HANDLE_STLS),
         debug_dir / "ink_mask.png",
         debug_dir / "surface_mask.png",
         debug_dir / "job.json",
@@ -463,6 +505,13 @@ def _report_path(value: str, out_dir: Path) -> str:
         return path.resolve().relative_to(out_dir).as_posix()
     except ValueError:
         return str(path)
+
+
+def _report_value(value: Any, out_dir: Path) -> Any:
+    """``_report_path`` for one ``extra_outputs`` entry (a path or a list of paths)."""
+    if isinstance(value, (list, tuple)):
+        return [_report_path(str(item), out_dir) for item in value]
+    return _report_path(str(value), out_dir)
 
 
 # ---------------------------------------------------------------------- main
@@ -695,6 +744,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     # ---- job spec (written even for --mask-only, so it can be inspected) ---
+    # the two handles are modelled to fit this roller; --mask-only never runs
+    # Blender, so it asks for none
+    with_handles = not args.no_handles and not args.mask_only
+    assets_dir = _find_assets_dir()
     stl_path = out_dir / f"{name}_roller.stl"
     blend_path = None if args.no_blend else out_dir / f"{name}_roller.blend"
     preview_paths = [] if args.no_render else [
@@ -713,7 +766,14 @@ def main(argv: list[str] | None = None) -> int:
             blend=str(blend_path) if blend_path else None,
             previews=[str(p) for p in preview_paths],
             orientation=args.orientation,
+            handles=[str(out_dir / n) for n in _HANDLE_STLS] if with_handles else [],
+            assembled_preview=(
+                str(out_dir / _ASSEMBLED_PREVIEW)
+                if with_handles and not args.no_render else None
+            ),
         ),
+        handle=None if not with_handles else contracts.HandleSpec(rib_height=args.handle_fit),
+        pin_stl=str((assets_dir / "pin.stl").resolve()) if assets_dir else None,
     )
     try:
         job.validate()
@@ -752,8 +812,8 @@ def main(argv: list[str] | None = None) -> int:
             _err(f"建模失败：{exc}")
             if stl_path.is_file() and stl_path.stat().st_size > 0:
                 _err(
-                    "STL 文件已经写出，失败发生在其后的步骤（例如预览渲染）；"
-                    "加 --no-render 跳过预览可避免这一步。"
+                    "STL 文件已经写出，失败发生在其后的步骤（例如预览渲染或握把生成）；"
+                    "加 --no-render 跳过预览，或加 --no-handles 只生成滚筒。"
                 )
             return 4
         except TimeoutError as exc:
@@ -768,7 +828,7 @@ def main(argv: list[str] | None = None) -> int:
                 "改用默认的 --relief-mode raster 即可避免"
             )
 
-    # ---- bundled handles and pin (full runs only) ---------------------------
+    # ---- bundled pin, generated handles and assembled preview (full runs only)
     extra_outputs: dict[str, Any] = {
         "preview_print": str(preview_print),
         "ink_mask": str(ink_mask_png),
@@ -781,18 +841,38 @@ def main(argv: list[str] | None = None) -> int:
         for entry in blender_stats.get("previews", []):
             if isinstance(entry, dict) and "path" in entry:
                 entry["path"] = _report_path(str(entry["path"]), out_dir)
-        assets_dir = _find_assets_dir()
+        for entry in blender_stats.get("handles", []) or []:
+            if isinstance(entry, dict) and "path" in entry:
+                entry["path"] = _report_path(str(entry["path"]), out_dir)
+        assembled = blender_stats.get("assembled_preview")
+        if isinstance(assembled, dict) and "path" in assembled:
+            assembled["path"] = _report_path(str(assembled["path"]), out_dir)
         if assets_dir is None:
-            warnings.append("没有找到 assets/ 下的配套把手和销钉，输出目录里缺少这几个文件。")
+            warnings.append(
+                "没有找到 assets/ 下的销钉（pin.stl），输出目录里缺少 销钉.stl，装配预览图里也没有销钉。"
+            )
         else:
             for src_name, dst_name in _ASSET_NAMES.items():
                 dst = out_dir / dst_name
                 try:
                     shutil.copyfile(assets_dir / src_name, dst)
                 except OSError as exc:
-                    _err(f"复制配套把手/销钉失败：{exc}")
+                    _err(f"复制配套销钉失败：{exc}")
                     return 2
                 extra_outputs[dst_name] = str(dst)
+        # the handles were asked for and the job succeeded, so both files
+        # must be there; a missing one is reported, never silently dropped
+        handle_files = [out_dir / n for n in _HANDLE_STLS]
+        written = [p for p in handle_files if p.is_file() and p.stat().st_size > 0]
+        if with_handles:
+            missing = [p.name for p in handle_files if p not in written]
+            if missing:
+                warnings.append(f"握把文件没有生成：{'、'.join(missing)}")
+            extra_outputs["handles"] = [str(p) for p in written]
+        if with_handles and not args.no_render:
+            assembled_png = out_dir / _ASSEMBLED_PREVIEW
+            if assembled_png.is_file() and assembled_png.stat().st_size > 0:
+                extra_outputs["assembled_preview"] = str(assembled_png)
 
     elapsed = time.monotonic() - started
     if args.relief_mode == "raster":
@@ -850,6 +930,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"Blender：{blender_stats.get('triangles')} 个三角形"
                 f"{raster_part}，建模 {blender_stats.get('seconds')} s"
             )
+            if blender_stats.get("handles"):
+                lines.append(
+                    f"握把：已按滚筒尺寸生成（{_HANDLE_STLS[0]} 带榫 / {_HANDLE_STLS[1]} 带槽）"
+                )
+            else:
+                lines.append("握把：未生成（--no-handles）")
         else:
             lines.append("Blender：未运行（--mask-only）")
         lines.append(f"输出目录：{out_dir}")

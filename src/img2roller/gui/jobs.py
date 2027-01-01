@@ -202,6 +202,8 @@ _GUI_TERMS: tuple[tuple[str, str], ...] = (
     ("--radius", "“半径”"),
     ("--length", "“长度”"),
     ("--relief", "“凸起高”"),
+    ("--handle-fit", "“握把配合”"),
+    ("--no-handles", "“不生成配套握把”"),
     ("--dilate-mm", "“加粗”"),
     ("--erode-mm", "“变细”"),
     ("--blur", "“阈值前模糊 σ”"),
@@ -215,6 +217,7 @@ _GUI_TERMS: tuple[tuple[str, str], ...] = (
 _GUI_PHRASES: tuple[tuple[str, str], ...] = (
     ("加 --invert 反相", "勾选 --invert"),
     ("加 --auto-body", "勾选 --auto-body"),
+    ("加 --no-handles", "勾选 --no-handles"),
     ("如 --threshold", "如把--threshold设为"),
     ("可加 --min-line-mm", "可把--min-line-mm设为"),
     ("可加 --min-island-mm2", "可把--min-island-mm2设为"),
